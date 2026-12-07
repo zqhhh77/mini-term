@@ -269,6 +269,7 @@ hook 上报（`mt-ai::hook_server`）一旦启用即为权威，退出以 Sessio
 - `relay-server/server`：axum 中转，只做转发不落盘；桌面端接入需携带 `MT_RELAY_DESKTOP_KEY`（未配置即拒绝一切桌面连接，fail-closed）
 - **AI 启动器**：桌面端配置的具名 `{名称, shell?, 命令}`，移动端只按 id 引用、看得到名字，命令文本从不经过移动端或中转（ADR 0002 的边界）
 - 部署见 `docs/deploy-relay.zh-CN.md`（英文版 `docs/deploy-relay.md`）
+- **relay-server 的镜像打包只走 GitHub Actions**：具体工作流是 `.github/workflows/relay-image.yml`，必须在容器镜像的多阶段构建里完成 PWA 与 Rust 服务的编译并产出可部署镜像（复用 `relay-server/Dockerfile`，构建上下文是仓库根）；**不要在用户机器上本地编译、打包 relay-server 镜像**，也不要把本地 `cargo build` / `npm run build` 的产物塞进镜像。Actions 是这条交付链路唯一的构建环境；本地仅保留仓库既有开发 / 测试命令，不用来产出部署镜像。
 
 ## 注意事项
 

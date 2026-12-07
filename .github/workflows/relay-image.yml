@@ -1,0 +1,159 @@
+name: Relay Server Image
+
+# relay-server 的唯一镜像交付入口：
+# - 只在 GitHub Actions 里用 relay-server/Dockerfile 构建，构建上下文是仓库根目录，
+#   由 Dockerfile 的 Node/Rust 多阶段构建完成 PWA 与服务编译；不在本机编译或打包；
+# - 推送桌面正式版 v* tag 时构建，镜像标签为去掉 v 的版本号；正式版（tag 不含 -）
+#   另打 latest，预发布不打 latest；
+# - workflow_dispatch 可指定分支 / tag / SHA 补建：tag 用版本号，其余用 sha-<短哈希>；
+#   只有显式勾选 latest 时才覆盖 latest；
+# - 推送到 GHCR：ghcr.io/<owner>/mini-term-relay，凭据用 GITHUB_TOKEN，不需要额外 secret；
+#   首次推送后如果包是私有的，在 GitHub 包的可见性设置里按需公开。
+# - OCI 标签带源码仓库、revision 与版本号，便于从镜像反查构建来源。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要构建的分支 / tag / SHA（默认 main）'
+        required: true
+        default: 'main'
+        type: string
+      latest:
+        description: '是否同时推送 latest（正式 v* tag 会自动推送）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-image-${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/mini-term-relay
+
+jobs:
+  build-and-push:
+    name: Build & push relay image
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Resolve image tags
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_LATEST: ${{ inputs.latest }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            REF="$INPUT_REF"
+            case "$REF" in
+              ''|*[!A-Za-z0-9._/-]*)
+                echo "::error::ref 含非法字符: $REF"
+                exit 1
+                ;;
+            esac
+            if git rev-parse --verify -q "refs/tags/$REF" >/dev/null; then
+              VERSION="${REF#v}"
+            else
+              VERSION="sha-$(git rev-parse --short HEAD)"
+            fi
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+
+          case "$VERSION" in
+            ''|*[!A-Za-z0-9._-]*)
+              echo "::error::镜像版本号无法由 ref 推导: $VERSION"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "version=$VERSION"
+            echo "tags<<EOF"
+            echo "$IMAGE:$VERSION"
+            if { [ "$EVENT_NAME" = push ] && [[ "$GITHUB_REF_NAME" != *-* ]]; } || [ "$INPUT_LATEST" = true ]; then
+              echo "$IMAGE:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx create --name relay-image-builder --driver docker-container --use
+
+      - name: Log in to GHCR
+        shell: bash
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+
+      # 编译全部发生在 Actions 的镜像构建阶段；本机既不跑 cargo/npm，也不跑 docker build。
+      - name: Build and push image
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mapfile -t TAG_LINES <<< "$TAGS"
+          tag_args=()
+          for tag in "${TAG_LINES[@]}"; do
+            if [ -n "$tag" ]; then
+              tag_args+=(--tag "$tag")
+            fi
+          done
+
+          docker buildx build \
+            --builder relay-image-builder \
+            --platform linux/amd64 \
+            --file relay-server/Dockerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            "${tag_args[@]}" \
+            --push \
+            .
+
+      - name: Write image summary
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          primary_tag=$(head -n1 <<< "$TAGS")
+          digest=$(docker buildx imagetools inspect "$primary_tag" \
+            | sed -n 's/^Digest:[[:space:]]*//p' | head -n1)
+          {
+            echo '### Relay Server Image'
+            echo ''
+            echo 'Tags:'
+            echo '```text'
+            printf '%s\n' "$TAGS"
+            echo '```'
+            echo ''
+            echo "Digest: \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
