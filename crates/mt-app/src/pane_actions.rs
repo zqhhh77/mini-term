@@ -58,17 +58,25 @@
 //! 点 × / 中键时焦点在页签上、确认框把焦点还给已经关掉的终端、项目里一个终端都不剩 ——
 //! 由 Workspace 的「焦点落空」兜底接住(`TerminalArea::restore_lost_focus`)。
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, Context, Entity, Window};
+use gpui::{
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Point, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+};
+use mt_app_core::agent_session::AgentDriverKind;
 use mt_config::{AiLauncher, AppConfig, ShellConfig};
+use mt_ui::icons::{AiVendor, BrandIcon, ShellIcon, ShellKind, VectorIcon};
+use mt_ui::tooltip::TooltipExt as _;
 
 use crate::i18n::{t, tr};
-use crate::menu;
+use crate::menu::{self, MenuEntry, MenuItem, MenuOptions};
 use crate::prompt::Confirm;
 use crate::session_branch::{BranchMenuSegment, branch_menu_segment};
 use crate::store::{AppStore, resolve_fork_cwd};
 use crate::tree::{PaneState, PaneStatus, SplitDirection, SplitNode, StatusLight};
+use crate::ui;
 
 /// 这个状态算「AI 会话还活着」吗。
 pub fn is_ai_alive(status: PaneStatus) -> bool {
@@ -119,110 +127,383 @@ pub fn leaf_of_pane_is_dead(store: &AppStore, project_id: &str, pane_id: &str) -
         .is_some_and(|node| leaf_is_dead(store, project_id, node.id()))
 }
 
-// === 新建终端菜单 ===
+// === 新建终端 / AI 会话菜单（方案 A：横向胶囊分组）===
 
-/// 这个项目能不能在「新建终端」菜单里出 AI 启动器段。
+/// `+` 胶囊分组菜单的宽度约束：兼顾「3 枚 GUI 胶囊单行排开」与窄分屏下不过宽。
+const NEW_TERMINAL_MENU_MIN_W: f32 = 240.0;
+const NEW_TERMINAL_MENU_MAX_W: f32 = 368.0;
+/// 单枚胶囊上限宽：防止超长自定义启动器名撑爆整行。
+const NEW_TERMINAL_CHIP_MAX_W: f32 = 168.0;
+
+/// 这个项目能不能在「新建」菜单里出 AI 相关段（GUI 会话与 AI 启动器）。
 ///
-/// 远程项目**一律不出**:SSH 项目的 PTY 是 ssh 启动器,启动初期可能停在口令或
-/// host key 确认交互上,**预写的命令会被当口令消费** —— 命令丢失之外,登录本身
-/// 还可能因此失败一次;存了密码的连接则会与 PTY 的密码 autofill 状态机抢同一次
-/// 输入。判据与 `AppStore::hydrate_project` 的自动续接守卫同源(`store/panes.rs`,
-/// 那里对远程项目跳过 resume 预写),也与移动端 `mt_relay::can_start_session`
-/// 把远程项目挡在发起会话之外的口径一致。
+/// 远程项目**一律不出**：
+/// - AI 启动器：SSH 项目的 PTY 启动初期可能停在口令或 host key 确认交互上，
+///   预写的命令会被当口令消费；
+/// - GUI 会话：结构化驱动目前仅支持本地项目。
 ///
-/// WSL 项目**不挡**:本地 PTY 直接起 `wsl.exe`,没有口令交互那一段。移动端连
-/// WSL 根项目一起挡是对话镜像盲发的问题,与桌面端这条路径无关。
+/// WSL 项目**不挡**：本地 PTY 直接起 `wsl.exe`，没有口令交互那一段。
 pub fn project_allows_launchers(ssh_connection_id: Option<&str>) -> bool {
     ssh_connection_id.is_none()
 }
 
-/// 「新建终端」菜单的数据源:shell 列表 + 该项目**可用**的启动器。
+/// `+` 菜单数据源：可用终端 + 可用 GUI 驱动 + 可用 AI 启动器。
 ///
-/// 与 [`new_terminal_menu_entries`] 一样收成一处 —— 三处入口各判一次远程守卫
-/// 迟早漏掉一处,而漏掉的那处正好是会把用户 ssh 口令吃掉的那条路。
-/// 项目不存在时按「不给启动器」处置(保守侧)。
-pub fn new_terminal_menu_data(
-    store: &AppStore,
-    project_id: &str,
-) -> (Vec<ShellConfig>, Vec<AiLauncher>) {
+/// 收成一处 —— 三处入口（页签栏 `+`、空态页、终端列表面板 `+`）共用同一份口径与远程守卫。
+#[derive(Clone, Debug)]
+pub struct NewTerminalMenuData {
+    pub shells: Vec<ShellConfig>,
+    pub gui_drivers: Vec<AgentDriverKind>,
+    pub launchers: Vec<AiLauncher>,
+    /// 本项目是否支持 AI 段（本地项目为 `true`，SSH 远程项目为 `false`）。
+    pub allow_ai: bool,
+}
+
+impl NewTerminalMenuData {
+    /// 这个菜单该不该弹出来（只有一个可选项时直接新建，免多点一次）。
+    pub fn should_show_menu(&self) -> bool {
+        should_show_new_terminal_menu(
+            self.shells.len(),
+            self.gui_drivers.len(),
+            self.launchers.len(),
+        )
+    }
+}
+
+/// 取当前项目的 `+` 菜单数据，并在本地项目下顺手触发一次后台 GUI CLI 刷新（不阻塞 UI）。
+pub fn new_terminal_menu_data(store: &AppStore, project_id: &str) -> NewTerminalMenuData {
     let shells = store.config().available_shells.clone();
-    let allows = store
+    let allow_ai = store
         .project(project_id)
         .is_some_and(|p| project_allows_launchers(p.ssh_connection_id.as_deref()));
-    let launchers = if allows {
-        store.mobile_relay().launchers
+    let (gui_drivers, launchers) = if allow_ai {
+        let drivers = store.available_gui_drivers();
+        store.refresh_available_gui_drivers();
+        (drivers, store.mobile_relay().launchers)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    (shells, launchers)
+    NewTerminalMenuData {
+        shells,
+        gui_drivers,
+        launchers,
+        allow_ai,
+    }
 }
 
-/// 「新建终端」菜单该不该弹出来。
+/// 「新建」菜单该不该弹出来。
 ///
-/// 原判据是 `shells.len() <= 1` —— 只有一个 shell 时直接开,别让单 shell 用户
-/// 每次多点一下(见 `terminal_area::render_leaf_tab_bar` 那处注释)。接入 AI
-/// 启动器后可选项变成两段,判据必须**连启动器一起算**,否则单 shell 用户永远
-/// 看不到启动器段。
-///
-/// ⚠️ **影响面比字面大**:启动器的读口径(`AppStore::mobile_relay`)在配置整块
-/// 缺失时回落 `Default`,含预置的 Claude / Codex 两条,`launcher_count` 因此
-/// 恒 ≥ 2 —— 除非用户把启动器删光。也就是说**所有**单 shell 用户点「+」从此
-/// 都会弹菜单,而不只是自己精简过 shell 列表的那批。这是有意为之:本次的目的
-/// 就是把启动器这个入口曝光出来,多的那一次点击换来的是「一键开 AI 会话」。
-///
-/// 例外是远程项目 —— [`new_terminal_menu_data`] 对它返回空启动器,
-/// 于是单 shell + 远程项目仍然是点一下直接开。
-pub fn should_show_new_terminal_menu(shell_count: usize, launcher_count: usize) -> bool {
-    shell_count + launcher_count > 1
+/// 把可用终端、可用 GUI 驱动与可用启动器一并计入：三者总数 > 1 时弹选择菜单；
+/// 仅剩唯一一条路（例如远程项目且只有 1 个 shell）时点一下直接开终端。
+pub fn should_show_new_terminal_menu(
+    shell_count: usize,
+    gui_driver_count: usize,
+    launcher_count: usize,
+) -> bool {
+    shell_count + gui_driver_count + launcher_count > 1
 }
 
-/// 「新建终端」菜单的条目:shell 段 +(有启动器时)AI 启动器段 +「管理启动器…」。
-///
-/// # 为什么收成一个入口
-///
-/// 新建终端有三条路:tab 栏的 `+`、空态的「+ 新建终端」按钮、终端面板的 `+`。
-/// 三处此前是同一份代码复制三遍,菜单内容一致纯靠人工对齐;加了启动器段之后
-/// 三份各改一遍必然漂移(与本模块开头「关终端必须收成一个入口」同一个理由)。
-///
-/// 落点差异由两个回调表达:前两处开 tab(带/不带锚点),第三处开面板。
-pub fn new_terminal_menu_entries(
-    shells: Vec<ShellConfig>,
-    launchers: Vec<AiLauncher>,
-    on_shell: impl Fn(ShellConfig, &mut Window, &mut App) + Clone + 'static,
-    on_launcher: impl Fn(AiLauncher, &mut Window, &mut App) + Clone + 'static,
-) -> Vec<menu::MenuEntry> {
-    let mut entries: Vec<menu::MenuEntry> = shells
-        .into_iter()
-        .map(|shell| {
-            let on_shell = on_shell.clone();
-            let name = shell.name.clone();
-            menu::item(name, move |window, cx| on_shell(shell.clone(), window, cx))
+/// 菜单分区规划（纯结构，便于单测直接断言分组显隐与顺序）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewTerminalMenuPlan {
+    pub has_shells: bool,
+    pub has_gui: bool,
+    pub has_launchers: bool,
+    /// 本地项目把启动器删光时，仍保留一条「管理启动器…」指路项。
+    pub has_standalone_manage_launchers: bool,
+}
+
+pub(crate) fn plan_new_terminal_menu(data: &NewTerminalMenuData) -> NewTerminalMenuPlan {
+    let has_shells = !data.shells.is_empty();
+    let has_gui = data.allow_ai && !data.gui_drivers.is_empty();
+    let has_launchers = data.allow_ai && !data.launchers.is_empty();
+    let has_standalone_manage_launchers = data.allow_ai && data.launchers.is_empty();
+    NewTerminalMenuPlan {
+        has_shells,
+        has_gui,
+        has_launchers,
+        has_standalone_manage_launchers,
+    }
+}
+
+/// `+` 胶囊分组菜单的宽度选项。
+pub fn new_terminal_menu_options() -> MenuOptions {
+    MenuOptions {
+        min_width: Some(px(NEW_TERMINAL_MENU_MIN_W)),
+        max_width: Some(px(NEW_TERMINAL_MENU_MAX_W)),
+        ..Default::default()
+    }
+}
+
+fn shell_kind_for_config(shell: &ShellConfig) -> ShellKind {
+    let by_name = ShellKind::from_shell_name(&shell.name);
+    if by_name != ShellKind::Unknown {
+        by_name
+    } else {
+        ShellKind::from_shell_name(&shell.command)
+    }
+}
+
+/// 单枚可点胶囊芯片：图标 + 截断标题，点击后先收菜单归还焦点再执行动作。
+fn entry_chip(
+    id: impl Into<SharedString>,
+    icon: AnyElement,
+    label: String,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id: SharedString = id.into();
+    let selector = id.to_string();
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .px(px(8.5))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(ui::bg_surface())
+        .border_1()
+        .border_color(ui::border_subtle())
+        .flex()
+        .items_center()
+        .gap(px(5.5))
+        .max_w(px(NEW_TERMINAL_CHIP_MAX_W))
+        .text_size(ui::font_px(12.0))
+        .text_color(ui::text_secondary())
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(ui::accent_subtle())
+                .border_color(ui::accent())
+                .text_color(ui::text_primary())
         })
-        .collect();
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            menu::close(window, cx);
+            on_click(window, cx);
+        })
+        .child(div().flex_none().flex().items_center().child(icon))
+        .child(div().min_w_0().truncate().child(label))
+        .into_any_element()
+}
 
-    // 启动器一条都没有时不出这一段(含标题与分隔线)——空标题比没有更难看
-    if !launchers.is_empty() {
-        entries.push(menu::separator());
-        entries.push(menu::MenuEntry::Header(
-            t("terminalArea", "aiLaunchers").into(),
-        ));
-        for launcher in launchers {
-            let on_launcher = on_launcher.clone();
-            let name = launcher.name.clone();
-            entries.push(menu::item(name, move |window, cx| {
-                on_launcher(launcher.clone(), window, cx)
-            }));
-        }
+/// 一块横向胶囊分组（标题行 + 可选右侧行内操作 + `flex-wrap` 胶囊行）。
+fn chip_section(
+    selector: &'static str,
+    title: &'static str,
+    header_action: Option<AnyElement>,
+    chips: Vec<AnyElement>,
+) -> AnyElement {
+    div()
+        .debug_selector(move || selector.to_string())
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(5.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(ui::font_px(10.5))
+                        .text_color(ui::text_muted())
+                        .child(title),
+                )
+                .children(header_action),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(chips),
+        )
+        .into_any_element()
+}
+
+/// 「AI 启动器」标题右侧的紧凑「管理…」入口（不单独占一行）。
+fn manage_launchers_header_action() -> AnyElement {
+    div()
+        .id("new-menu-manage-launchers")
+        .debug_selector(|| "new-menu-manage-launchers".into())
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(3.5))
+        .px(px(5.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .text_size(ui::font_px(10.5))
+        .text_color(ui::text_muted())
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(ui::with_alpha(ui::accent(), 0.14))
+                .text_color(ui::accent())
+        })
+        .tip(t("terminalArea", "manageLaunchers"))
+        .on_click(|_, window, cx| {
+            cx.stop_propagation();
+            menu::close(window, cx);
+            crate::mobile_panel::open(window, cx);
+        })
+        .child(VectorIcon::new(crate::activity_bar::SETTINGS, px(11.0)).ink(ui::text_muted()))
+        .child(t("terminalArea", "manageShort"))
+        .into_any_element()
+}
+
+/// 构造 `+` 胶囊分组菜单的条目：可用终端 + 可用 GUI 会话 + 可用 AI 启动器（+ 可选底部重开项）。
+///
+/// 三处入口（页签栏 `+`、空态页、终端列表面板 `+`）共用这一份；落点差异由三个回调表达。
+pub fn new_terminal_menu_entries(
+    data: NewTerminalMenuData,
+    on_shell: impl Fn(ShellConfig, &mut Window, &mut App) + Clone + 'static,
+    on_gui_driver: impl Fn(AgentDriverKind, &mut Window, &mut App) + Clone + 'static,
+    on_launcher: impl Fn(AiLauncher, &mut Window, &mut App) + Clone + 'static,
+    reopen_item: Option<MenuEntry>,
+) -> Vec<MenuEntry> {
+    let plan = plan_new_terminal_menu(&data);
+    let mut entries: Vec<MenuEntry> = Vec::new();
+
+    if plan.has_shells {
+        let shells = data.shells;
+        let on_shell = on_shell.clone();
+        entries.push(MenuEntry::Custom(Rc::new(move |_window, _cx| {
+            let chips = shells
+                .iter()
+                .enumerate()
+                .map(|(idx, shell)| {
+                    let shell_click = shell.clone();
+                    let on_shell = on_shell.clone();
+                    let icon = ShellIcon::new(shell_kind_for_config(shell))
+                        .size(px(14.0))
+                        .color(ui::text_secondary())
+                        .contrast(ui::bg_surface())
+                        .into_any_element();
+                    entry_chip(
+                        format!("new-menu-shell-{idx}"),
+                        icon,
+                        shell.name.clone(),
+                        move |window, cx| on_shell(shell_click.clone(), window, cx),
+                    )
+                })
+                .collect();
+            chip_section(
+                "new-menu-section-shells",
+                t("terminalArea", "terminal"),
+                None,
+                chips,
+            )
+        })));
     }
 
-    // 启动器配置住在「移动端」面板里(它同时是移动端发起会话的名单),
-    // 桌面端用户找不到那个入口 —— 这一条是唯一的指路牌,故**总是**出现。
-    entries.push(menu::separator());
-    entries.push(menu::item(
-        t("terminalArea", "manageLaunchers"),
-        crate::mobile_panel::open,
-    ));
+    if plan.has_gui {
+        if !entries.is_empty() {
+            entries.push(menu::separator());
+        }
+        let drivers = data.gui_drivers;
+        let on_gui_driver = on_gui_driver.clone();
+        entries.push(MenuEntry::Custom(Rc::new(move |_window, _cx| {
+            let chips = drivers
+                .iter()
+                .map(|&driver| {
+                    let on_gui_driver = on_gui_driver.clone();
+                    let icon = BrandIcon::new(Some(crate::agent_session::driver_vendor(driver)))
+                        .size(px(14.0))
+                        .color(ui::text_primary())
+                        .into_any_element();
+                    entry_chip(
+                        format!("new-menu-gui-{}", driver.key()),
+                        icon,
+                        driver.label().to_string(),
+                        move |window, cx| on_gui_driver(driver, window, cx),
+                    )
+                })
+                .collect();
+            chip_section(
+                "new-menu-section-gui",
+                t("terminalArea", "guiSessions"),
+                None,
+                chips,
+            )
+        })));
+    }
+
+    if plan.has_launchers {
+        if !entries.is_empty() {
+            entries.push(menu::separator());
+        }
+        let launchers = data.launchers;
+        let on_launcher = on_launcher.clone();
+        entries.push(MenuEntry::Custom(Rc::new(move |_window, _cx| {
+            let chips = launchers
+                .iter()
+                .enumerate()
+                .map(|(idx, launcher)| {
+                    let launcher_click = launcher.clone();
+                    let on_launcher = on_launcher.clone();
+                    let vendor = AiVendor::infer(None, Some(&launcher.command));
+                    let icon = BrandIcon::new(vendor)
+                        .size(px(14.0))
+                        .color(ui::text_secondary())
+                        .into_any_element();
+                    entry_chip(
+                        format!("new-menu-launcher-{idx}"),
+                        icon,
+                        launcher.name.clone(),
+                        move |window, cx| on_launcher(launcher_click.clone(), window, cx),
+                    )
+                })
+                .collect();
+            chip_section(
+                "new-menu-section-launchers",
+                t("terminalArea", "aiLaunchers"),
+                Some(manage_launchers_header_action()),
+                chips,
+            )
+        })));
+    } else if plan.has_standalone_manage_launchers {
+        if !entries.is_empty() {
+            entries.push(menu::separator());
+        }
+        entries.push(
+            MenuItem::new(t("terminalArea", "manageLaunchers"))
+                .icon(|_, _| {
+                    VectorIcon::new(crate::activity_bar::SETTINGS, px(13.0))
+                        .ink(ui::text_muted())
+                        .into_any_element()
+                })
+                .on_click(crate::mobile_panel::open)
+                .into(),
+        );
+    }
+
+    if let Some(reopen) = reopen_item {
+        if !entries.is_empty() {
+            entries.push(menu::separator());
+        }
+        entries.push(reopen);
+    }
+
     entries
+}
+
+/// 弹出 `+` 胶囊分组菜单。
+#[allow(clippy::too_many_arguments)]
+pub fn show_new_terminal_menu(
+    position: Point<Pixels>,
+    data: NewTerminalMenuData,
+    on_shell: impl Fn(ShellConfig, &mut Window, &mut App) + Clone + 'static,
+    on_gui_driver: impl Fn(AgentDriverKind, &mut Window, &mut App) + Clone + 'static,
+    on_launcher: impl Fn(AiLauncher, &mut Window, &mut App) + Clone + 'static,
+    reopen_item: Option<MenuEntry>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let entries =
+        new_terminal_menu_entries(data, on_shell, on_gui_driver, on_launcher, reopen_item);
+    menu::show_with(position, entries, new_terminal_menu_options(), window, cx);
 }
 
 /// 盘点一组 pane 里活着的 AI 会话,返回它们的显示名(顺序同 tab 顺序)。
@@ -245,7 +526,13 @@ pub fn ai_session_labels(
 /// 比关 tab / 关整组多一条 `ptyId !== undefined`:布局是从 `config.json` 恢复的,
 /// 落盘时带着 `ai-idle` 的 pane 在 PTY 起来之前**什么都不会被杀掉**,
 /// 拿它去拦关窗纯属噪音。状态判据本身与关 tab 完全相同。
+///
+/// GUI Agent 会话的对话与回合完整持久化在 `agent_sessions.db` 中、重启自动冷恢复,
+/// 空闲或冷态关窗不会损失进度,只有正在执行或等待用户审批/回答时([`is_ai_busy`])才计入。
 pub fn counts_for_window_close(pane: &PaneState) -> bool {
+    if pane.is_agent() {
+        return is_ai_busy(pane);
+    }
     pane.pty_id.is_some() && is_ai_alive(pane.status)
 }
 
@@ -542,16 +829,16 @@ pub fn close_tabs(
     );
 }
 
-/// 关掉之后要不要把键盘焦点交给接手的终端:关之前焦点在某个终端里(`focused_before`),
-/// 而那个终端这一关就没了(`still_alive == false`)。
+/// 关掉之后要不要把键盘焦点交给接手的终端或 GUI 会话:关之前焦点在某个 pane 里
+/// (`focused_before`),而那个 pane 这一关就没了(`still_alive == false`)。
 ///
 /// 焦点原本在别处(文件树、项目列表、另一个没被关的终端)一律不动 —— 关的是别的组,
 /// 用户手上的事不该被打断。
-fn focus_follows_close(focused_before: Option<u32>, still_alive: bool) -> bool {
+fn focus_follows_close(focused_before: Option<&str>, still_alive: bool) -> bool {
     focused_before.is_some() && !still_alive
 }
 
-/// 关掉之后把键盘焦点交给接手的终端(见 [`focus_follows_close`])。
+/// 关掉之后把键盘焦点交给接手的 pane(见 [`focus_follows_close`])。
 ///
 /// 接手的是活动项目里逻辑焦点所在的 pane —— `AppStore::close_pane` 刚把逻辑焦点交到它
 /// 手上(同组眼前那个 tab,整组没了就是相邻那一组)。从前这里什么都不做:被关的终端
@@ -560,11 +847,11 @@ fn focus_follows_close(focused_before: Option<u32>, still_alive: bool) -> bool {
 /// 兜底接住(落到终端区的兜底焦点上,见 `TerminalArea::restore_lost_focus`)。
 fn hand_focus_after_close(
     store: &Entity<AppStore>,
-    focused_before: Option<u32>,
+    focused_before: Option<&str>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let alive = focused_before.is_some_and(|pty_id| store.read(cx).terminal(pty_id).is_some());
+    let alive = focused_before.is_some_and(|key| store.read(cx).is_pane_live_key_alive(key));
     if !focus_follows_close(focused_before, alive) {
         return;
     }
@@ -590,7 +877,7 @@ fn hand_focus_after_close(
 /// `do_close` 是在弹窗的 action 里跑的,没有这层租约;这里排到本轮 effect 之后,
 /// 两条路才是真的同一种调用环境,不必去推敲 `AppStore::close_*` 会不会读回它们。
 ///
-/// 「焦点在哪个终端里」**在入口处就记下**:弹了确认框之后焦点在框上,等到确认那一刻再看
+/// 「焦点在哪个 pane 里」**在入口处就记下**:弹了确认框之后焦点在框上,等到确认那一刻再看
 /// 就分不清了。确认框取消不走 `do_close`,焦点由弹窗还回原处,这里一下都不碰。
 fn close_after_prompt(
     store: Entity<AppStore>,
@@ -599,11 +886,11 @@ fn close_after_prompt(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let focused_before = store.read(cx).focused_terminal(window, cx);
+    let focused_before = store.read(cx).focused_pane_live_key(window, cx);
     if !close_needs_prompt(store.read(cx).config(), prompt.ai_busy, prompt.dead) {
         window.defer(cx, move |window, cx| {
             store.update(cx, |store, cx| do_close(store, cx));
-            hand_focus_after_close(&store, focused_before, window, cx);
+            hand_focus_after_close(&store, focused_before.as_deref(), window, cx);
         });
         return;
     }
@@ -627,7 +914,7 @@ fn close_after_prompt(
             // 弹窗随后(关闭动画走完)会把焦点「还」给打开它之前的那个句柄 —— 正是刚关掉
             // 的终端,还不回去就是一次焦点落空,由 Workspace 的兜底再交回接手的终端。
             // 这里先交一次,确认之后立刻就能打字
-            hand_focus_after_close(&store, focused_before, window, cx);
+            hand_focus_after_close(&store, focused_before.as_deref(), window, cx);
         },
         window,
         cx,
@@ -792,6 +1079,7 @@ pub fn fork_pane_session(
         .read(cx)
         .project_state(&project_id)
         .and_then(|s| s.pane(&pane_id))
+        .filter(|p| !p.is_agent())
         .and_then(|p| p.ai_session.clone())
     else {
         return;
@@ -845,31 +1133,256 @@ pub fn fork_pane_session(
 mod tests {
     use super::*;
 
-    /// 「只有一个可选项就别弹菜单」那道闸:接入 AI 启动器后必须**连启动器一起算**。
-    /// 只按 shell 数判的话,单 shell 用户永远看不到启动器段 —— 而那正是这次要给
-    /// 他们的入口。因为启动器读口径缺省含预置两条,实际效果是所有单 shell 用户
-    /// 点「+」都会弹菜单(远程项目除外,那边启动器为空)。
+    /// 「只有一个可选项就别弹菜单」那道闸：可用终端、可用 GUI 与可用启动器一并计入。
     #[test]
-    fn single_option_gate_counts_launchers_too() {
-        // 一个 shell、零启动器:只有一条路,直接开(原行为;也是远程项目的情形)
-        assert!(!should_show_new_terminal_menu(1, 0));
-        // 一个 shell、一条启动器:有得选了,必须弹
-        assert!(should_show_new_terminal_menu(1, 1));
-        // 预置两条启动器是缺省状态 —— 单 shell 用户实际落在这一档
-        assert!(should_show_new_terminal_menu(1, 2));
+    fn single_option_gate_counts_gui_and_launchers_too() {
+        // 一个 shell、零 GUI、零启动器：只有一条路，直接开（也是单 shell 远程项目的情形）
+        assert!(!should_show_new_terminal_menu(1, 0, 0));
+        // 一个 shell、一个可用 GUI（哪怕删光了启动器）：必须弹
+        assert!(should_show_new_terminal_menu(1, 1, 0));
+        // 一个 shell、零 GUI、一条启动器：必须弹
+        assert!(should_show_new_terminal_menu(1, 0, 1));
+        // 预置两条启动器是缺省状态 —— 单 shell 本地用户实际落在这一档
+        assert!(should_show_new_terminal_menu(1, 0, 2));
         // 多 shell 照旧弹
-        assert!(should_show_new_terminal_menu(2, 0));
-        // 一条 shell 都没有(配置损坏)也不弹:调用方那条分支会回落默认 shell
-        assert!(!should_show_new_terminal_menu(0, 0));
+        assert!(should_show_new_terminal_menu(2, 0, 0));
+        // 什么都没有（配置损坏）也不弹：调用方回落默认 shell
+        assert!(!should_show_new_terminal_menu(0, 0, 0));
     }
 
-    /// 远程项目不出启动器段:ssh 启动初期停在口令/host key 交互上时,
-    /// 预写的 `{命令}\r` 会被当口令消费 —— 判据与 `hydrate_project` 的自动续接
-    /// 守卫同源。WSL 不挡(本地直接起 wsl.exe,没有那段交互)。
+    /// 远程项目不出 AI 相关段（GUI 会话与 AI 启动器）：WSL 不挡。
     #[test]
     fn launcher_section_hidden_for_remote_projects_only() {
         assert!(project_allows_launchers(None));
         assert!(!project_allows_launchers(Some("conn-1")));
+    }
+
+    fn fake_shell(name: &str, command: &str) -> ShellConfig {
+        ShellConfig {
+            name: name.into(),
+            command: command.into(),
+            args: None,
+        }
+    }
+
+    fn fake_launcher(name: &str, command: &str) -> AiLauncher {
+        AiLauncher {
+            id: name.into(),
+            name: name.into(),
+            shell: None,
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn menu_plan_includes_three_sections_and_hides_empty_or_remote_ai() {
+        // 本地项目三类齐全：终端 + GUI + 启动器（管理收进启动器标题栏，不单独占行）
+        let full = NewTerminalMenuData {
+            shells: vec![fake_shell("pwsh", "pwsh"), fake_shell("cmd", "cmd")],
+            gui_drivers: vec![
+                AgentDriverKind::ClaudeStream,
+                AgentDriverKind::CodexAppServer,
+            ],
+            launchers: vec![fake_launcher("Claude", "claude")],
+            allow_ai: true,
+        };
+        assert_eq!(
+            plan_new_terminal_menu(&full),
+            NewTerminalMenuPlan {
+                has_shells: true,
+                has_gui: true,
+                has_launchers: true,
+                has_standalone_manage_launchers: false,
+            }
+        );
+
+        // 本地项目未检测到任何 GUI CLI：隐藏 GUI 段
+        let no_gui = NewTerminalMenuData {
+            gui_drivers: Vec::new(),
+            ..full.clone()
+        };
+        assert_eq!(
+            plan_new_terminal_menu(&no_gui),
+            NewTerminalMenuPlan {
+                has_shells: true,
+                has_gui: false,
+                has_launchers: true,
+                has_standalone_manage_launchers: false,
+            }
+        );
+
+        // 本地项目删光启动器：不出空启动器段，保留独立「管理启动器…」指路项
+        let no_launchers = NewTerminalMenuData {
+            launchers: Vec::new(),
+            ..full.clone()
+        };
+        assert_eq!(
+            plan_new_terminal_menu(&no_launchers),
+            NewTerminalMenuPlan {
+                has_shells: true,
+                has_gui: true,
+                has_launchers: false,
+                has_standalone_manage_launchers: true,
+            }
+        );
+
+        // SSH 远程项目：只留终端段，隐藏 GUI、启动器与管理启动器
+        let remote = NewTerminalMenuData {
+            allow_ai: false,
+            ..full
+        };
+        assert_eq!(
+            plan_new_terminal_menu(&remote),
+            NewTerminalMenuPlan {
+                has_shells: true,
+                has_gui: false,
+                has_launchers: false,
+                has_standalone_manage_launchers: false,
+            }
+        );
+    }
+
+    #[test]
+    fn menu_entries_separator_layout_matches_sections() {
+        let data = NewTerminalMenuData {
+            shells: vec![fake_shell("pwsh", "pwsh")],
+            gui_drivers: vec![AgentDriverKind::ClaudeStream],
+            launchers: vec![fake_launcher("Claude", "claude")],
+            allow_ai: true,
+        };
+        let entries = new_terminal_menu_entries(
+            data,
+            |_, _, _| {},
+            |_, _, _| {},
+            |_, _, _| {},
+            Some(menu::item("reopen", |_, _| {})),
+        );
+        // 3 个胶囊自定义段 + 1 条底部重开，中间恰有 3 条分隔线（总长 7）
+        let kinds: Vec<&str> = entries
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Custom(_) => "custom",
+                MenuEntry::Separator => "---",
+                MenuEntry::Item(_) => "item",
+                MenuEntry::Header(_) | MenuEntry::HeaderValue(_, _) => "header",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["custom", "---", "custom", "---", "custom", "---", "item"]
+        );
+    }
+
+    #[test]
+    fn shell_kind_falls_back_to_command_when_name_is_custom() {
+        assert_eq!(
+            shell_kind_for_config(&fake_shell("pwsh", "pwsh.exe")),
+            ShellKind::Pwsh
+        );
+        assert_eq!(
+            shell_kind_for_config(&fake_shell("我的终端", r"C:\Windows\System32\cmd.exe")),
+            ShellKind::Cmd
+        );
+    }
+
+    #[gpui::test]
+    fn 方案a胶囊菜单渲染三段并支持单击直开gui驱动(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        struct MenuHost {
+            menu: Entity<menu::ContextMenu>,
+        }
+        impl gpui::Render for MenuHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(self.menu.clone())
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(menu::init);
+        mt_ui::motion::set_reduce_motion(true);
+        let (_host, vcx) = cx.add_window_view(|_, cx| MenuHost {
+            menu: menu::layer(cx),
+        });
+
+        let picked_driver: Rc<RefCell<Option<AgentDriverKind>>> = Rc::new(RefCell::new(None));
+        let picked_for_cb = Rc::clone(&picked_driver);
+
+        let data = NewTerminalMenuData {
+            shells: vec![
+                fake_shell("pwsh", "pwsh"),
+                fake_shell("wsl", "wsl"),
+                fake_shell("cmd", "cmd"),
+            ],
+            gui_drivers: AgentDriverKind::ALL.to_vec(),
+            launchers: vec![
+                fake_launcher("Claude", "claude"),
+                fake_launcher("Codex", "codex"),
+                fake_launcher("agy", "agy"),
+            ],
+            allow_ai: true,
+        };
+
+        vcx.update(|window, cx| {
+            show_new_terminal_menu(
+                gpui::point(px(40.0), px(40.0)),
+                data,
+                |_, _, _| {},
+                move |driver, _, _| {
+                    *picked_for_cb.borrow_mut() = Some(driver);
+                },
+                |_, _, _| {},
+                Some(menu::item("重新打开 pwsh", |_, _| {})),
+                window,
+                cx,
+            );
+        });
+        // 根面板进场动画（`MENU_IN` 160ms，浮层豁免减少动画）播完前命中区被裁在起始小框里
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+
+        let shells_b = vcx
+            .debug_bounds("new-menu-section-shells")
+            .expect("终端段应渲染出来");
+        let gui_b = vcx
+            .debug_bounds("new-menu-section-gui")
+            .expect("GUI 段应渲染出来");
+        let launchers_b = vcx
+            .debug_bounds("new-menu-section-launchers")
+            .expect("启动器段应渲染出来");
+        assert!(shells_b.bottom() <= gui_b.top(), "终端段应在 GUI 段上方");
+        assert!(
+            gui_b.bottom() <= launchers_b.top(),
+            "GUI 段应在启动器段上方"
+        );
+        assert!(
+            vcx.debug_bounds("new-menu-manage-launchers").is_some(),
+            "管理启动器行内入口应在启动器标题右侧"
+        );
+
+        let codex_chip = vcx
+            .debug_bounds("new-menu-gui-codex")
+            .expect("Codex 胶囊应渲染出来");
+        vcx.simulate_mouse_move(codex_chip.center(), None, gpui::Modifiers::none());
+        vcx.simulate_click(codex_chip.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *picked_driver.borrow(),
+            Some(AgentDriverKind::CodexAppServer),
+            "单击 Codex 胶囊应直接触发对应 GUI 驱动"
+        );
+        assert!(
+            !vcx.update(|_, cx| menu::is_open(cx)),
+            "单击胶囊后菜单应自动关闭"
+        );
     }
 
     fn pane(label: &str, status: PaneStatus) -> PaneState {
@@ -1186,15 +1699,19 @@ mod tests {
         ));
     }
 
-    /// 关掉的正是拿着键盘焦点的终端才交接;焦点在别处(文件树、没被关的终端)不动。
+    /// 关掉的正是拿着键盘焦点的终端或 GUI 会话才交接;焦点在别处(文件树、没被关的终端)不动。
     #[test]
     fn 只有关掉拿着焦点的终端才交接键盘焦点() {
         assert!(
-            focus_follows_close(Some(3), false),
+            focus_follows_close(Some("pty:3"), false),
             "焦点所在的终端被关了:交给接手的"
         );
         assert!(
-            !focus_follows_close(Some(3), true),
+            focus_follows_close(Some("agent:s1"), false),
+            "焦点所在的 GUI 会话被关了:交给接手的"
+        );
+        assert!(
+            !focus_follows_close(Some("pty:3"), true),
             "焦点所在的终端还在(关的是别的组 / 别的 tab):不动"
         );
         assert!(
@@ -1336,6 +1853,47 @@ mod tests {
 
         // 关 tab 那条口径**不看** pty_id —— 两者有意不同,别互相同化
         assert!(is_ai_alive(restored.status));
+    }
+
+    /// GUI Agent 会话完整持久化可冷恢复:空闲 / 冷态 / 出错都不拦关窗,只有正在干活或
+    /// 等用户审批/回答时才拦关窗。
+    #[test]
+    fn 关窗盘点对_gui_会话只拦进行中与待处理() {
+        let make_agent = |status: PaneStatus, attention: bool| {
+            let mut p = PaneState::new_agent(
+                mt_app_core::agent_session::AgentSessionId("s1".into()),
+                Some("claude"),
+                "Claude Code",
+                None,
+            );
+            p.status = status;
+            p.attention = attention;
+            p
+        };
+        assert!(!counts_for_window_close(&make_agent(
+            PaneStatus::Idle,
+            false
+        )));
+        assert!(!counts_for_window_close(&make_agent(
+            PaneStatus::AiIdle,
+            false
+        )));
+        assert!(!counts_for_window_close(&make_agent(
+            PaneStatus::Error,
+            false
+        )));
+        assert!(counts_for_window_close(&make_agent(
+            PaneStatus::AiWorking,
+            false
+        )));
+        assert!(counts_for_window_close(&make_agent(
+            PaneStatus::AiIdle,
+            true
+        )));
+        assert!(counts_for_window_close(&make_agent(
+            PaneStatus::AiWorking,
+            true
+        )));
     }
 
     /// 状态判据与关 tab 完全一致:只有两个 AI 态算,idle / error 都不算。

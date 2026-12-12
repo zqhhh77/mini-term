@@ -50,7 +50,7 @@ use gpui::{
 use mt_ui::tooltip::TooltipExt as _;
 
 use super::image_pixels::{FrameGeom, PIXELATE_FROM, paint_with_tile, visible_src};
-use super::{FileViewer, toolbar_outline_button};
+use super::{FileViewer, TOOLBAR_CONTROL_H, toolbar_outline_button};
 use crate::i18n::t;
 use crate::image_lightbox::{ZOOM_STEP, fit_zoom, wheel_zoom_factor, zoom_about, zoom_scroll_px};
 use crate::ui;
@@ -357,7 +357,7 @@ fn zoom_bounds(fit: Option<f32>) -> (f32, f32) {
 
 /// 下一档倍率:严格大于(放大)/ 小于(缩小)当前值的最近一档;档位之外按
 /// [`ZOOM_STEP`] 乘除。不夹上下限 —— 调用方随后按 [`zoom_bounds`] 夹。
-pub(super) fn step_zoom(current: f32, zoom_in: bool) -> f32 {
+pub(crate) fn step_zoom(current: f32, zoom_in: bool) -> f32 {
     if zoom_in {
         ZOOM_LEVELS
             .iter()
@@ -455,7 +455,7 @@ pub(super) fn image_key_action(key: &str, mods: &Modifiers) -> Option<ImageKey> 
 }
 
 /// 工具栏上的百分比:10% 以下留一位小数(超大图适应窗口时会到这一段),其余取整。
-pub(super) fn format_zoom(zoom: f32) -> String {
+pub(crate) fn format_zoom(zoom: f32) -> String {
     let percent = zoom * 100.0;
     if percent < 10.0 {
         format!("{percent:.1}%")
@@ -496,7 +496,7 @@ pub(super) fn pixel_geom(
 }
 
 /// 工具栏上的原始尺寸「宽 × 高」。
-pub(super) fn format_dimensions(natural: Size<f32>) -> String {
+pub(crate) fn format_dimensions(natural: Size<f32>) -> String {
     format!(
         "{} × {}",
         natural.width.round() as i64,
@@ -691,9 +691,9 @@ impl FileViewer {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(26.0))
-                .py(px(4.0))
-                .text_size(ui::font_px(13.0))
+                .w(px(22.0))
+                .h_full()
+                .text_size(ui::font_px(12.0))
                 .text_color(if enabled {
                     ui::text_muted()
                 } else {
@@ -712,8 +712,9 @@ impl FileViewer {
                 .child(glyph)
         };
         let stepper = div()
+            .h(px(TOOLBAR_CONTROL_H))
             .flex()
-            .items_center()
+            .items_stretch()
             .rounded(px(4.0))
             .border_1()
             .border_color(ui::border_default())
@@ -728,15 +729,16 @@ impl FileViewer {
             .child(
                 div()
                     .id("file-viewer-image-zoom")
-                    .min_w(px(48.0))
+                    .min_w(px(44.0))
+                    .h_full()
                     .px(px(4.0))
-                    .py(px(4.0))
                     .flex()
+                    .items_center()
                     .justify_center()
                     .border_l_1()
                     .border_r_1()
                     .border_color(ui::border_subtle())
-                    .text_size(ui::font_px(12.0))
+                    .text_size(ui::font_px(11.5))
                     .text_color(ui::text_secondary())
                     .tip(t("fileViewer", "imageViewHint"))
                     .child(format_zoom(zoom)),
@@ -758,10 +760,10 @@ impl FileViewer {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(ui::font_px(12.0))
+                        .text_size(ui::font_px(11.5))
                         .text_color(ui::text_muted())
                         .child(format_dimensions(natural)),
                 )

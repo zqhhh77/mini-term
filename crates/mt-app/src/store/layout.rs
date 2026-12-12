@@ -380,6 +380,22 @@ impl AppStore {
         cx.changed(StoreEvent::Config(ConfigSection::View));
     }
 
+    // === 中栏下段「文件」块折叠 ===
+
+    /// 中栏下段「文件」块是否折叠。
+    pub fn file_tree_collapsed(&self) -> bool {
+        self.file_tree_collapsed
+    }
+
+    pub fn set_file_tree_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.file_tree_collapsed == collapsed {
+            return;
+        }
+        self.file_tree_collapsed = collapsed;
+        self.save_layout_soon(cx);
+        cx.changed(StoreEvent::Config(ConfigSection::View));
+    }
+
     // === 终端列表竖条 ===
 
     /// 终端区右缘的「终端列表」竖条是否展开。
@@ -415,7 +431,7 @@ impl AppStore {
         cx.changed(StoreEvent::LayoutChanged);
     }
 
-    /// 全部项目里活着的 pane id。
+    /// 全部项目里活着的 pane id（GUI Agent 会话 pane 已在布局树中）。
     // 拆分前是私有方法;调用点在 `store::projects::remove_project`,升到 `pub(super)`。
     pub(super) fn live_pane_ids(&self) -> HashSet<String> {
         self.project_states
@@ -503,6 +519,7 @@ impl AppStore {
             middle_column_visible: Some(self.config.middle_column_visible),
             right_drawer_width: self.config.right_drawer_width,
             terminals_panel_visible: Some(self.terminals_panel_visible),
+            file_tree_collapsed: Some(self.file_tree_collapsed),
             git_detail_width: self.git_detail_width,
             window: self.window_geometry,
         });

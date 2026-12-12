@@ -927,3 +927,203 @@ fn 整篇交回_text_view_时_frontmatter_仍单独成块() {
     assert!(!rest.contains("title:"));
     assert!(doc.outline.is_empty());
 }
+
+// ─── 纯 HTML <img> 块与行内解析 ─────────────────────────────────
+
+#[test]
+fn 纯_html_图片块_支持居中和宽高与多张并排() {
+    let readme_logo = r#"<p align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="Mini-Term Logo">
+</p>"#;
+    let block = parse_pure_html_images(readme_logo).expect("应识别纯 img 段落");
+    assert_eq!(block.align, Some(MdAlign::Center));
+    assert_eq!(block.images.len(), 1);
+    assert_eq!(block.images[0].url, "docs/icon.png");
+    assert_eq!(block.images[0].alt, "Mini-Term Logo");
+    assert_eq!(block.images[0].html_width, Some(128));
+    assert_eq!(block.images[0].html_height, Some(128));
+
+    let standalone = r#"<img src='shots/a.png?x=1&amp;y=2' width="600px" title="主界面" />"#;
+    let block = parse_pure_html_images(standalone).expect("单个 img 应识别");
+    assert_eq!(block.align, None);
+    assert_eq!(block.images[0].url, "shots/a.png?x=1&y=2");
+    assert_eq!(block.images[0].title.as_deref(), Some("主界面"));
+    assert_eq!(block.images[0].html_width, Some(600));
+    assert_eq!(block.images[0].html_height, None);
+
+    let multi = r#"<div align="right"><img src=a.png><img src="b.png" width="50%"></div>"#;
+    let block = parse_pure_html_images(multi).expect("多张 img 应识别");
+    assert_eq!(block.align, Some(MdAlign::Right));
+    assert_eq!(block.images.len(), 2);
+    assert_eq!(block.images[0].url, "a.png");
+    assert_eq!(block.images[1].url, "b.png");
+    assert_eq!(block.images[1].html_width, None, "百分比宽不按像素强解析");
+}
+
+#[test]
+fn 纯_html_图片块_含链接或文字或其它标签时交回_textview() {
+    for html in [
+        r#"<p align="center"><a href="https://x.y"><img src="a.png"></a></p>"#,
+        r#"<p><img src="a.png"> 附带说明</p>"#,
+        r#"<p><img src="a.png"><br></p>"#,
+        r#"<!-- <img src="a.png"> -->"#,
+        r#"<img alt="缺 src">"#,
+        r#"<p><img src="a.png"></div>"#,
+        r#"<p><img src="a.png""#,
+    ] {
+        assert!(
+            parse_pure_html_images(html).is_none(),
+            "含其它结构或残缺标签必须退回 TextView: {html}"
+        );
+    }
+
+    assert!(parse_single_html_img(r#"<img src="a.png" width="32">"#).is_some());
+    assert!(parse_single_html_img(r#"<p><img src="a.png"></p>"#).is_none());
+    assert!(parse_single_html_img(r#"<img src="a.png"><img src="b.png">"#).is_none());
+}
+
+#[test]
+fn 收集_markdown_图片_url_覆盖行内与纯_html_忽略代码块() {
+    let src = concat!(
+        "- 列表 ![a](one.png)\n",
+        "> 引用 ![b](https://x.y/two.png)\n",
+        "\n",
+        "<p align=\"center\"><img src=\"three.png\"></p>\n",
+        "\n",
+        "```md\n",
+        "![code](ignored.png)\n",
+        "```\n",
+    );
+    let mut urls = Vec::new();
+    collect_markdown_image_urls(src, &mut urls);
+    assert_eq!(urls, vec!["one.png", "https://x.y/two.png", "three.png"]);
+}
+
+// ─── 引用式图片(`![alt][id]` + `[id]: url`) ─────────────────────
+
+/// 解析整篇,取根下第 `ix` 个子节点。
+fn nth_root_child(src: &str, ix: usize) -> MarkdownNode {
+    let ast = markdown::to_mdast(src, &ParseOptions::gfm()).expect("解析");
+    ast.children().expect("根有子节点")[ix].clone()
+}
+
+#[test]
+fn 引用式图片_按定义表解析成图片目标() {
+    let src = concat!(
+        "![完整][r1] ![折叠][] ![简写]\n",
+        "\n",
+        "[R1]: img/a.png \"标题\"\n",
+        "[折叠]: img/b.png\n",
+        "[简写]: <img/c d.png>\n",
+    );
+    let para = nth_root_child(src, 0);
+    assert!(image_needs_definitions(&para));
+    let defs = MdDefinitions::from_source(src);
+    let segs = split_top_level_image_paragraph(&para, Some(&defs)).expect("纯引用式图片段落");
+    let [MdSegment::Images(images)] = segs.as_slice() else {
+        panic!("{segs:?}");
+    };
+    // 标识符大小写不敏感(mdast 规范化后比对);三种引用写法都认
+    let got: Vec<_> = images
+        .iter()
+        .map(|img| (img.url.as_str(), img.alt.as_str(), img.title.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("img/a.png", "完整", Some("标题")),
+            ("img/b.png", "折叠", None),
+            ("img/c d.png", "简写", None),
+        ]
+    );
+    assert!(images.iter().all(|img| img.link.is_none()));
+
+    // 没有定义表(分块路径 / 远程)时不认,交回 TextView,与改动前一致
+    assert_eq!(split_top_level_image_paragraph(&para, None), None);
+}
+
+#[test]
+fn 引用式链接包图片_外链仍按定义表落到链接() {
+    let src = concat!(
+        "[![徽章][badge]][home] [![本地](img/x.png)][doc]\n",
+        "\n",
+        "[badge]: img/badge.svg\n",
+        "[home]: https://example.com\n",
+        "[doc]: ./other.md\n",
+    );
+    let para = nth_root_child(src, 0);
+    assert!(image_needs_definitions(&para));
+    let defs = MdDefinitions::from_source(src);
+    let segs = split_top_level_image_paragraph(&para, Some(&defs)).expect("徽章行");
+    let [MdSegment::Images(images)] = segs.as_slice() else {
+        panic!("{segs:?}");
+    };
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].url, "img/badge.svg");
+    assert_eq!(images[0].link.as_deref(), Some("https://example.com"));
+    assert_eq!(images[1].url, "img/x.png");
+    assert_eq!(images[1].link.as_deref(), Some("./other.md"));
+}
+
+#[test]
+fn 引用式写法_只在需要时才查定义表() {
+    // 普通图片 / 普通链接包图片 / 文字型引用链接都不必解析全文
+    for src in [
+        "![a](a.png)\n",
+        "[![a](a.png)](https://x.y)\n",
+        "看 [文档][doc]\n\n[doc]: https://x.y\n",
+        "纯文字\n",
+    ] {
+        assert!(
+            !image_needs_definitions(&nth_root_child(src, 0)),
+            "不该查定义表: {src:?}"
+        );
+    }
+    // 行内插件拿到的是单个节点:引用式图片本身要查
+    let para = nth_root_child("说明 ![图][r] 后续\n\n[r]: a.png\n", 0);
+    let MarkdownNode::Paragraph(paragraph) = &para else {
+        panic!("{para:?}");
+    };
+    let image_ref = paragraph
+        .children
+        .iter()
+        .find(|child| matches!(child, MarkdownNode::ImageReference(_)))
+        .expect("段落里有引用式图片");
+    assert!(image_needs_definitions(image_ref));
+    let defs = MdDefinitions::from_source("说明 ![图][r] 后续\n\n[r]: a.png\n");
+    let image = markdown_image_from_node(image_ref, Some(&defs)).expect("行内引用式图片");
+    assert_eq!((image.url.as_str(), image.alt.as_str()), ("a.png", "图"));
+    // 混合段落整段不是纯图片,块插件不接
+    assert_eq!(split_top_level_image_paragraph(&para, Some(&defs)), None);
+}
+
+#[test]
+fn 收集_markdown_图片_url_覆盖引用式图片() {
+    let src = concat!(
+        "- 列表 ![a][one]\n",
+        "> 引用 ![b][two]\n",
+        "\n",
+        "![没定义][missing]\n",
+        "\n",
+        "[one]: img/one.png\n",
+        "[two]: https://x.y/two.png\n",
+        "[one]: img/ignored.png\n",
+    );
+    let mut urls = Vec::new();
+    collect_markdown_image_urls(src, &mut urls);
+    // 同名定义取第一条;找不到定义的 `![..][missing]` 本来就只是文字
+    assert_eq!(urls, vec!["img/one.png", "https://x.y/two.png"]);
+}
+
+#[test]
+fn 定义表缓存_同一篇只解析一次_换文档就换() {
+    let cache = MdDefinitionsCache::default();
+    let a = "![x][r]\n\n[r]: a.png\n";
+    let first = cache.for_source(a);
+    let again = cache.for_source(a);
+    assert!(Arc::ptr_eq(&first, &again), "同一篇应复用缓存");
+    let b = "![x][r]\n\n[r]: b.png\n";
+    let other = cache.for_source(b);
+    assert!(!Arc::ptr_eq(&first, &other));
+    assert_eq!(other.get("r").map(|(url, _)| url), Some("b.png"));
+}

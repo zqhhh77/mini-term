@@ -20,7 +20,7 @@ use super::pure::{
     AiProjects, DoneScope, PendingFork, TitleBarLight, collect_ai_projects,
     compute_title_bar_light, find_pane_of_pty, push_lineage_edge, resolve_fork_edge,
 };
-use super::{AppStore, PendingAlert, ProjectState, StoreEvent};
+use super::{AlertOrigin, AlertSource, AppStore, PendingAlert, ProjectState, StoreEvent};
 
 impl AppStore {
     // === AI 任务标记(⚑)===
@@ -483,6 +483,17 @@ impl AppStore {
                     project_id: owner,
                     sound_path: self.config.ai_completion_sound_path.clone(),
                     remote,
+                    origin: AlertOrigin {
+                        source: AlertSource::Terminal {
+                            pty_id: change.pty_id,
+                        },
+                        pane_id,
+                        agent,
+                        old_status,
+                        new_status: status,
+                        old_attention,
+                        cause: change.cause,
+                    },
                 })
             }
             AiEvent::Session(identity) => {
@@ -517,7 +528,7 @@ impl AppStore {
         }
     }
 
-    fn notify_prefs(&self) -> NotifyPrefs {
+    pub(super) fn notify_prefs(&self) -> NotifyPrefs {
         NotifyPrefs {
             sound: self.config.ai_completion_sound,
             flash: self.config.ai_completion_taskbar_flash,
@@ -675,6 +686,18 @@ impl AppStore {
     /// 「下一件该我做的事」在哪个 pane。`only_project` 限定项目内挑。
     pub fn next_attention_target(&self, only_project: Option<&str>) -> Option<(String, String)> {
         crate::notify::pick_attention_target(self.pane_refs(only_project), self.done.order())
+    }
+
+    /// 任务栏角标此刻代表的那个 pane(待确认/异常 > 未读完成),点任务栏图标时跳它。
+    ///
+    /// 与 [`Self::next_attention_target`] 不同,处理中与已读完成**不兜底**:角标转圈
+    /// 或不亮时点任务栏图标只把窗口带到前台。done 判据取 [`DoneScope::Unread`],
+    /// 与角标计数同源 —— 所以必须在窗口聚焦**之前**算好(聚焦即清未读),见
+    /// `taskbar_badge` 模块注释里的「点击快照」。
+    pub fn taskbar_badge_target(&self) -> Option<(String, String)> {
+        crate::notify::pick_badge_target(self.pane_refs(None), self.done.order(), |id| {
+            self.done.is_unread(id)
+        })
     }
 
     /// 按 `session_id` 跨**全部项目**找「在跑」的 pane。对应
@@ -887,7 +910,7 @@ fn clear_deleted_session_identity(state: &mut ProjectState, session_id: &str) ->
 fn saved_layout_mentions_session(layout: &SavedProjectLayout, session_id: &str) -> bool {
     fn node_mentions(node: &SavedSplitNode, session_id: &str) -> bool {
         match node {
-            SavedSplitNode::Leaf { pane, panes } => pane.iter().chain(panes).any(|pane| {
+            SavedSplitNode::Leaf { pane, panes, .. } => pane.iter().chain(panes).any(|pane| {
                 pane.ai_session
                     .as_ref()
                     .is_some_and(|s| s.session_id == session_id)
@@ -1165,6 +1188,7 @@ mod tests {
                 cwd: None,
                 session_id: id.into(),
             }),
+            agent_session_id: None,
         };
         let tab = |split_layout| SavedTab {
             custom_title: None,
@@ -1173,6 +1197,7 @@ mod tests {
         let layout = SavedProjectLayout {
             tabs: vec![
                 tab(SavedSplitNode::Leaf {
+                    active_pane_index: None,
                     pane: None,
                     panes: vec![saved_pane(None)],
                 }),
@@ -1180,10 +1205,12 @@ mod tests {
                     direction: "horizontal".into(),
                     children: vec![
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: None,
                             panes: vec![saved_pane(None), saved_pane(Some("nested"))],
                         },
                         SavedSplitNode::Leaf {
+                            active_pane_index: None,
                             pane: Some(saved_pane(Some("legacy"))),
                             panes: Vec::new(),
                         },

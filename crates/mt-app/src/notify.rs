@@ -1,12 +1,13 @@
 //! AI 完成 / 待确认的平台桌面提醒（提示音合成/播放与任务栏闪烁）。
 //!
-//! 纯通知状态机（DoneTracker / AlertPlan / ToastKind / pick_attention_target）
-//! 已下沉至 [mt_service::notify]，这里原样再导出以保持调用路径不变。
+//! 纯通知状态机（DoneTracker / AlertPlan / ToastKind / pick_attention_target /
+//! pick_badge_target）已下沉至 [mt_service::notify]，这里原样再导出以保持调用路径不变。
 
 use gpui::{App, AppContext as _, Entity, EventEmitter, Global};
 
 pub use mt_service::notify::{
     DoneTracker, NotifyPrefs, PaneRef, StatusTransition, ToastKind, pick_attention_target,
+    pick_badge_target,
 };
 
 use crate::store::PendingAlert;
@@ -39,6 +40,13 @@ pub fn alert_hub(cx: &App) -> Option<Entity<AlertHub>> {
 /// 仅任务栏闪烁经 [`AlertHub`] 转发给当前活着的窗口。
 pub fn deliver_app_alert(alert: PendingAlert, cx: &mut App) {
     if alert.plan.sound {
+        // 每响一声记一行：完成与待确认放同一个声音，几声挨得近就听成「莫名其妙的一连串」，
+        // 排查时按 `[alert]` grep，逐声对上来源 pane、状态迁移与成因
+        tracing::info!(
+            "[alert] 响铃 {} project={}",
+            alert.origin,
+            alert.project_name
+        );
         play_sound(alert.sound_path.as_deref());
     }
     if alert.plan.flash

@@ -264,17 +264,16 @@ impl TerminalsPanel {
                 let Some(pid) = this.store.read(cx).active_project_id.clone() else {
                     return;
                 };
-                let (shells, launchers) =
-                    pane_actions::new_terminal_menu_data(this.store.read(cx), &pid);
-                if !pane_actions::should_show_new_terminal_menu(shells.len(), launchers.len()) {
+                let data = pane_actions::new_terminal_menu_data(this.store.read(cx), &pid);
+                if !data.should_show_menu() {
                     this.store.update(cx, |store, cx| {
                         store.new_panel(&pid, None, window, cx);
                     });
                     return;
                 }
-                let entries = pane_actions::new_terminal_menu_entries(
-                    shells,
-                    launchers,
+                pane_actions::show_new_terminal_menu(
+                    click_position(event, window),
+                    data,
                     {
                         let store = this.store.clone();
                         let pid = pid.clone();
@@ -283,6 +282,19 @@ impl TerminalsPanel {
                             store.update(cx, |store, cx| {
                                 store.new_panel(&pid, Some(shell), window, cx);
                             });
+                        }
+                    },
+                    {
+                        let pid = pid.clone();
+                        move |driver, window, cx| {
+                            crate::agent_session::open_gui_session(
+                                Some(pid.clone()),
+                                driver,
+                                None,
+                                true,
+                                window,
+                                cx,
+                            );
                         }
                     },
                     {
@@ -295,8 +307,10 @@ impl TerminalsPanel {
                             });
                         }
                     },
+                    None,
+                    window,
+                    cx,
                 );
-                menu::show(click_position(event, window), entries, window, cx);
             }))
     }
 }

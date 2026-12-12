@@ -14,6 +14,7 @@ import {
   attachmentSendGate,
   clearCommandReceipt,
   closeMirror,
+  interruptSession,
   loadOlderMirror,
   requestProjectFiles,
   requestProjectSkills,
@@ -32,14 +33,25 @@ import { isAtBottom, MirrorRowList, MirrorSkeleton } from './MirrorContent';
 import { TerminalView } from './TerminalView';
 import {
   buildMirrorRows,
+  hasActiveApproval,
   hasAnswerableQuestion,
   resolveMirrorActivity,
   type MirrorRow,
 } from './mirrorRows';
+import {
+  buildSlashAssistItems,
+  detectAssistTrigger,
+  extendReplacementEndForTrailingSpace,
+  filterSkills,
+  formatSlashEntryInsertion,
+  isSkillReloadCommand,
+  type BuiltinSlashCommand,
+  type SlashAssistEntry,
+} from './inputAssist';
 import type { MirrorMessage, MobileSkillItem } from './protocol';
 
-/** 镜像滚动区尾部的轻量状态指示:working = AI 工作中;answer = 等你作答上方提问 */
-type ScrollIndicator = 'working' | 'answer';
+/** 镜像滚动区尾部的轻量状态指示:working = AI 工作中;answer = 等你作答;approval = 等你审批 */
+type ScrollIndicator = 'working' | 'answer' | 'approval';
 
 /**
  * 当前镜像 pane 的状态字符串与待处理位,取自会话列表结构快照。
@@ -65,6 +77,16 @@ function selectPaneAttention(s: ReturnType<typeof useRelayStore.getState>): bool
   return false;
 }
 
+function selectPaneSessionKind(s: ReturnType<typeof useRelayStore.getState>): string | undefined {
+  const m = s.mirror;
+  if (!m) return undefined;
+  for (const project of s.projects) {
+    const pane = project.panes.find((p) => p.paneId === m.paneId);
+    if (pane) return pane.sessionKind;
+  }
+  return m.sessionKind;
+}
+
 /**
  * 尾部状态行。按状态换 key 重新挂载,每次切换都自下而上滑入——方向性位移,
  * 不做从透明起播的淡入(深色背景上读起来像闪烁)。
@@ -83,11 +105,16 @@ const ActivityIndicator = memo(function ActivityIndicator({ kind }: { kind: Scro
       </div>
     );
   }
-  // 已有一张可作答的卡片:卡片本身就是醒目的黄框,这里只轻声指个路,不再抢眼
   return (
     <div className="mirror-activity is-answer" role="status">
       <span aria-hidden="true">↑</span>
-      <span>{t('mirror.activity.answerQuestion')}</span>
+      <span>
+        {t(
+          kind === 'approval'
+            ? 'mirror.activity.answerApproval'
+            : 'mirror.activity.answerQuestion',
+        )}
+      </span>
     </div>
   );
 });
@@ -178,54 +205,6 @@ const TerminalGuideEmptyCard = memo(function TerminalGuideEmptyCard({
   );
 });
 
-interface AssistTrigger {
-  kind: 'file' | 'skill';
-  start: number;
-  end: number;
-  query: string;
-}
-
-/**
- * 解析输入框当前光标处是否处于 `@文件` 或 `/技能`（含 Codex `$技能`）补全上下文。
- * 触发符必须在字符串开头或空白字符之后，避免在邮箱 / URL 中间误弹。
- */
-function detectAssistTrigger(text: string, caret: number): AssistTrigger | null {
-  const safeCaret = Math.max(0, Math.min(caret, text.length));
-  let start = safeCaret;
-  while (start > 0 && !/\s/.test(text[start - 1])) {
-    start -= 1;
-  }
-  if (start >= safeCaret) return null;
-  const token = text.slice(start, safeCaret);
-  const head = token[0];
-  if (head === '@') {
-    return { kind: 'file', start, end: safeCaret, query: token.slice(1) };
-  }
-  if (head === '/' || head === '$') {
-    return { kind: 'skill', start, end: safeCaret, query: token.slice(1) };
-  }
-  return null;
-}
-
-function filterSkills(skills: MobileSkillItem[], query: string): MobileSkillItem[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return skills;
-  const scored: Array<{ rank: number; item: MobileSkillItem }> = [];
-  for (const item of skills) {
-    const name = item.name.toLowerCase();
-    const desc = (item.description ?? '').toLowerCase();
-    if (name.startsWith(q)) {
-      scored.push({ rank: 0, item });
-    } else if (name.includes(q)) {
-      scored.push({ rank: 1, item });
-    } else if (desc.includes(q)) {
-      scored.push({ rank: 2, item });
-    }
-  }
-  scored.sort((a, b) => a.rank - b.rank || a.item.name.localeCompare(b.item.name));
-  return scored.map((s) => s.item);
-}
-
 const NO_ATTACHMENTS: Attachment[] = [];
 
 /**
@@ -236,12 +215,15 @@ const CommandComposer = memo(function CommandComposer() {
   const t = useT();
   // 细粒度订阅:只关心开关、paneId、输入辅助能力与发送回执,AI 推新消息时不打扰正在输入的输入框
   const paneId = useRelayStore((s) => s.mirror?.paneId ?? '');
+  const isAgentSession = useRelayStore((s) => s.mirror?.sessionKind === 'agent');
+  const paneStatus = useRelayStore(selectPaneStatus);
   const mirrorAvailable = useRelayStore((s) => s.mirror !== null && !s.mirror.closed);
   const receipt = useRelayStore((s) => s.mirror?.receipt ?? null);
   const sending = useRelayStore((s) => s.mirror?.pendingCommandId != null);
   const desktopOnline = useRelayStore((s) => s.desktopOnline);
   const supportsInputAssist = useRelayStore((s) => s.supportsInputAssist);
   const supportsAttachments = useRelayStore((s) => s.supportsAttachments);
+  const supportsAgentSessions = useRelayStore((s) => s.supportsAgentSessions);
   // 与中转的链路在重连:输入框照常可写(草稿不丢、键盘不收起),只是发不出去
   const linkDown = useRelayStore(selectLinkDown);
 
@@ -287,7 +269,7 @@ const CommandComposer = memo(function CommandComposer() {
     }
   }, [rawTrigger, dismissedKey]);
 
-  // 触发 `@` 文件检索（150ms 防抖）或 `/` 技能加载（按 pane 缓存）
+  // 触发 `@` 文件检索（150ms 防抖）或 `/`·`$` 技能加载（按 pane 缓存）
   useEffect(() => {
     if (!trigger || !paneId) return;
     setActiveIndex(0);
@@ -300,6 +282,21 @@ const CommandComposer = memo(function CommandComposer() {
     requestProjectSkills(paneId);
   }, [trigger?.kind, trigger?.query, paneId]);
 
+  const builtinSlashCommands = useMemo<BuiltinSlashCommand[]>(
+    () => [
+      { name: 'compact', description: t('mirror.assist.cmdCompact') },
+      { name: 'clear', description: t('mirror.assist.cmdClear') },
+      { name: 'model', description: t('mirror.assist.cmdModel') },
+    ],
+    [t],
+  );
+
+  const slashItems = useMemo<SlashAssistEntry[]>(() => {
+    if (!trigger || trigger.kind !== 'slash') return [];
+    const list = skillsState && skillsState.paneId === paneId ? skillsState.skills : [];
+    return buildSlashAssistItems(list, builtinSlashCommands, trigger.query, trigger.atMessageStart);
+  }, [trigger, skillsState, paneId, builtinSlashCommands]);
+
   const matchedSkills = useMemo(() => {
     if (!trigger || trigger.kind !== 'skill') return [];
     if (!skillsState || skillsState.paneId !== paneId) return [];
@@ -308,7 +305,12 @@ const CommandComposer = memo(function CommandComposer() {
 
   const fileItems =
     trigger?.kind === 'file' && filesState && filesState.paneId === paneId ? filesState.files : [];
-  const candidateCount = trigger?.kind === 'file' ? fileItems.length : matchedSkills.length;
+  const candidateCount =
+    trigger?.kind === 'file'
+      ? fileItems.length
+      : trigger?.kind === 'slash'
+        ? slashItems.length
+        : matchedSkills.length;
 
   useEffect(() => {
     if (activeIndex >= candidateCount && candidateCount > 0) {
@@ -331,12 +333,15 @@ const CommandComposer = memo(function CommandComposer() {
     if (!receipt || !sent || receipt.commandId !== sent.commandId) return;
     inflight.current = null;
     const next = draftAfterReceipt(text, sent.text, receipt.status);
+    if (receipt.status === 'ok' && paneId && isSkillReloadCommand(sent.text)) {
+      requestProjectSkills(paneId, true);
+    }
     if (next !== text) {
       setText(next);
       setCaret(0);
       setDismissedKey(null);
     }
-  }, [receipt, text]);
+  }, [receipt, text, paneId]);
 
   // 输入框随内容自增高（最多 6 行）
   useEffect(() => {
@@ -353,7 +358,10 @@ const CommandComposer = memo(function CommandComposer() {
   }, [text]);
 
   const applyReplacement = useCallback((start: number, end: number, inserted: string) => {
-    setText((prev) => prev.slice(0, start) + inserted + prev.slice(end));
+    setText((prev) => {
+      const replaceEnd = extendReplacementEndForTrailingSpace(prev, end, inserted);
+      return prev.slice(0, start) + inserted + prev.slice(replaceEnd);
+    });
     const nextCaret = start + inserted.length;
     setCaret(nextCaret);
     setDismissedKey(null);
@@ -372,6 +380,15 @@ const CommandComposer = memo(function CommandComposer() {
       applyReplacement(trigger.start, trigger.end, formatted);
     },
     [trigger, applyReplacement],
+  );
+
+  const pickSlashEntry = useCallback(
+    (entry: SlashAssistEntry) => {
+      if (!trigger) return;
+      const prefix = skillsState?.paneId === paneId && skillsState.prefix ? skillsState.prefix : '/';
+      applyReplacement(trigger.start, trigger.end, formatSlashEntryInsertion(entry, prefix));
+    },
+    [trigger, skillsState, paneId, applyReplacement],
   );
 
   const pickSkill = useCallback(
@@ -426,7 +443,10 @@ const CommandComposer = memo(function CommandComposer() {
   if (receipt) {
     switch (receipt.status) {
       case 'ok':
-        notice = { text: t('mirror.receiptOk'), tone: 'ok' };
+        notice = {
+          text: t(isAgentSession ? 'mirror.agentReceiptOk' : 'mirror.receiptOk'),
+          tone: 'ok',
+        };
         break;
       case 'failed':
         notice = { text: t(`mirror.receiptFail.${receipt.reason ?? 'writeFailed'}`), tone: 'fail' };
@@ -436,6 +456,12 @@ const CommandComposer = memo(function CommandComposer() {
         break;
     }
   }
+  const canStopAgent =
+    isAgentSession &&
+    supportsAgentSessions &&
+    paneStatus === 'ai-working' &&
+    !disabled &&
+    !linkDown;
 
   const assistLoading =
     trigger?.kind === 'file'
@@ -452,6 +478,13 @@ const CommandComposer = memo(function CommandComposer() {
   const skillPrefix =
     skillsState?.paneId === paneId && skillsState.prefix ? skillsState.prefix : '/';
 
+  const skillSourceLabel = (source?: string) => {
+    if (source === 'project') return t('mirror.assist.sourceProject');
+    if (source === 'user') return t('mirror.assist.sourceUser');
+    if (source === 'system') return t('mirror.assist.sourceSystem');
+    return source ?? '';
+  };
+
   return (
     <div className="composer">
       {trigger && (
@@ -460,7 +493,9 @@ const CommandComposer = memo(function CommandComposer() {
             <span className="assist-title">
               {trigger.kind === 'file'
                 ? t('mirror.assist.filesTitle')
-                : t('mirror.assist.skillsTitle')}
+                : trigger.kind === 'slash'
+                  ? t('mirror.assist.commandsTitle')
+                  : t('mirror.assist.skillsTitle')}
             </span>
             {trigger.kind === 'file' && filesState?.paneId === paneId && filesState.truncated && (
               <span className="assist-badge">{t('mirror.assist.truncated')}</span>
@@ -498,6 +533,59 @@ const CommandComposer = memo(function CommandComposer() {
                   </button>
                 ))
               )
+            ) : trigger.kind === 'slash' ? (
+              slashItems.length === 0 ? (
+                <div className="assist-empty">
+                  {assistLoading ? t('mirror.assist.loading') : t('mirror.assist.noCommands')}
+                </div>
+              ) : (
+                slashItems.map((entry, idx) =>
+                  entry.kind === 'command' ? (
+                    <button
+                      key={`cmd:${entry.name}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeIndex}
+                      className={`assist-item${idx === activeIndex ? ' is-active' : ''}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => pickSlashEntry(entry)}
+                    >
+                      <div className="assist-item-top">
+                        <span className="assist-item-main">/{entry.name}</span>
+                        <span className="assist-source">{t('mirror.assist.sourceCommand')}</span>
+                      </div>
+                      {entry.description && (
+                        <span className="assist-item-desc">{entry.description}</span>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      key={`skill:${entry.skill.source ?? ''}:${entry.skill.name}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeIndex}
+                      className={`assist-item${idx === activeIndex ? ' is-active' : ''}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => pickSlashEntry(entry)}
+                    >
+                      <div className="assist-item-top">
+                        <span className="assist-item-main">
+                          <span className="assist-item-prefix">/skill:</span>
+                          {entry.skill.name}
+                        </span>
+                        {entry.skill.source && (
+                          <span className="assist-source">
+                            {skillSourceLabel(entry.skill.source)}
+                          </span>
+                        )}
+                      </div>
+                      {entry.skill.description && (
+                        <span className="assist-item-desc">{entry.skill.description}</span>
+                      )}
+                    </button>
+                  ),
+                )
+              )
             ) : matchedSkills.length === 0 ? (
               <div className="assist-empty">
                 {assistLoading ? t('mirror.assist.loading') : t('mirror.assist.noSkills')}
@@ -515,15 +603,11 @@ const CommandComposer = memo(function CommandComposer() {
                 >
                   <div className="assist-item-top">
                     <span className="assist-item-main">
-                      {skillPrefix}
+                      <span className="assist-item-prefix">{skillPrefix}</span>
                       {skill.name}
                     </span>
                     {skill.source && (
-                      <span className="assist-source">
-                        {skill.source === 'project'
-                          ? t('mirror.assist.sourceProject')
-                          : t('mirror.assist.sourceUser')}
-                      </span>
+                      <span className="assist-source">{skillSourceLabel(skill.source)}</span>
                     )}
                   </div>
                   {skill.description && <span className="assist-item-desc">{skill.description}</span>}
@@ -585,10 +669,10 @@ const CommandComposer = memo(function CommandComposer() {
             </button>
             <button
               type="button"
-              className={`composer-assist-btn${trigger?.kind === 'skill' ? ' is-active' : ''}`}
+              className={`composer-assist-btn${trigger?.kind === 'slash' || trigger?.kind === 'skill' ? ' is-active' : ''}`}
               disabled={!assistEnabled}
-              title={t('mirror.assist.skillsTitle')}
-              aria-label={t('mirror.assist.skillsTitle')}
+              title={t('mirror.assist.commandsTitle')}
+              aria-label={t('mirror.assist.commandsTitle')}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => insertTriggerChar('/')}
             >
@@ -601,7 +685,7 @@ const CommandComposer = memo(function CommandComposer() {
           className="composer-input"
           value={text}
           rows={1}
-          placeholder={t('mirror.inputPlaceholder')}
+          placeholder={t(isAgentSession ? 'mirror.agentInputPlaceholder' : 'mirror.inputPlaceholder')}
           disabled={disabled}
           onChange={(e) => {
             setText(e.target.value);
@@ -633,6 +717,9 @@ const CommandComposer = memo(function CommandComposer() {
                   if (trigger.kind === 'file') {
                     const item = fileItems[activeIndex];
                     if (item) pickFile(item.path);
+                  } else if (trigger.kind === 'slash') {
+                    const entry = slashItems[activeIndex];
+                    if (entry) pickSlashEntry(entry);
                   } else {
                     const skill = matchedSkills[activeIndex];
                     if (skill) pickSkill(skill);
@@ -647,6 +734,17 @@ const CommandComposer = memo(function CommandComposer() {
             }
           }}
         />
+        {canStopAgent && (
+          <button
+            type="button"
+            className="composer-stop"
+            title={t('mirror.stopAria')}
+            aria-label={t('mirror.stopAria')}
+            onClick={() => interruptSession()}
+          >
+            {t('mirror.stop')}
+          </button>
+        )}
         <button
           className="composer-send"
           disabled={sendBlocked || sendGate !== 'ok'}
@@ -696,6 +794,10 @@ export function MirrorView() {
   const linkDown = useRelayStore(selectLinkDown);
   const paneStatus = useRelayStore(selectPaneStatus);
   const paneNeedsAttention = useRelayStore(selectPaneAttention);
+  const paneSessionKind = useRelayStore(selectPaneSessionKind);
+  const mirrorSessionKind = useRelayStore((s) => s.mirror?.sessionKind);
+  const isAgentSession = mirrorSessionKind === 'agent' || paneSessionKind === 'agent';
+  const canUseTerminal = supportsTerminalView && !isAgentSession;
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   // 加载更早历史的补偿锚点:head = 请求时的首条消息对象,height = 插入前的 scrollHeight
@@ -706,6 +808,7 @@ export function MirrorView() {
   const [expandedTools, setExpandedTools] = useState<ReadonlySet<number>>(() => new Set());
 
   const rows = useMemo(() => buildMirrorRows(messages, rowsCache.current), [messages]);
+  const activeApproval = useMemo(() => hasActiveApproval(rows), [rows]);
   const answerableQuestion = useMemo(
     () => hasAnswerableQuestion(rows, supportsQuestionBatch),
     [rows, supportsQuestionBatch],
@@ -717,14 +820,18 @@ export function MirrorView() {
     paneStatus,
     needsAttention: paneNeedsAttention,
     hasAnswerableQuestion: answerableQuestion,
+    hasActiveApproval: activeApproval,
+    isAgentSession,
   });
-  const isTerminalGuide = activity === 'terminalGuide';
-  const canOpenTerminal = supportsTerminalView && !closed;
-  const showTerminalDot = viewMode === 'chat' && isTerminalGuide && canOpenTerminal;
+  const isTerminalGuide = activity === 'terminalGuide' && !isAgentSession;
+  const canOpenTerminal = canUseTerminal && !closed;
+  const effectiveViewMode = canUseTerminal ? viewMode : 'chat';
+  const showTerminalDot = effectiveViewMode === 'chat' && isTerminalGuide && canOpenTerminal;
   const showEmptyTerminalGuide = loaded && rows.length === 0 && isTerminalGuide;
-  const showPinnedTerminalGuide = viewMode === 'chat' && isTerminalGuide && !showEmptyTerminalGuide;
+  const showPinnedTerminalGuide =
+    effectiveViewMode === 'chat' && isTerminalGuide && !showEmptyTerminalGuide;
   const scrollIndicator: ScrollIndicator | null =
-    activity === 'working' || activity === 'answer' ? activity : null;
+    activity === 'working' || activity === 'answer' || activity === 'approval' ? activity : null;
   const openTerminalView = useCallback(() => setMirrorViewMode('terminal'), []);
 
   useLayoutEffect(() => {
@@ -844,15 +951,18 @@ export function MirrorView() {
           title={t('sessions.rename.action')}
           onClick={() => setRenaming(true)}
         >
-          {title}
+          {isAgentSession && (
+            <span className="pane-kind-badge mirror-kind-badge">{t('sessions.guiBadge')}</span>
+          )}
+          <span className="mirror-title-text">{title}</span>
         </button>
-        {supportsTerminalView && (
+        {canUseTerminal && (
           <div className="mirror-mode-switch" role="tablist">
             <button
               type="button"
               role="tab"
-              aria-selected={viewMode === 'chat'}
-              className={`mirror-mode-btn${viewMode === 'chat' ? ' is-active' : ''}`}
+              aria-selected={effectiveViewMode === 'chat'}
+              className={`mirror-mode-btn${effectiveViewMode === 'chat' ? ' is-active' : ''}`}
               onClick={() => setMirrorViewMode('chat')}
             >
               {t('mirror.view.chat')}
@@ -860,8 +970,8 @@ export function MirrorView() {
             <button
               type="button"
               role="tab"
-              aria-selected={viewMode === 'terminal'}
-              className={`mirror-mode-btn${viewMode === 'terminal' ? ' is-active' : ''}${showTerminalDot ? ' is-attention' : ''}`}
+              aria-selected={effectiveViewMode === 'terminal'}
+              className={`mirror-mode-btn${effectiveViewMode === 'terminal' ? ' is-active' : ''}${showTerminalDot ? ' is-attention' : ''}`}
               onClick={openTerminalView}
             >
               <span>{t('mirror.view.terminal')}</span>
@@ -890,7 +1000,7 @@ export function MirrorView() {
         </div>
       )}
 
-      {viewMode === 'terminal' ? (
+      {effectiveViewMode === 'terminal' ? (
         <TerminalView />
       ) : (
         <>

@@ -7,11 +7,13 @@
 //!
 //! **依赖红线**：绝不依赖 `gpui` / `gpui-component` / `mt-ui`（由 `tests/layers.test.cjs` 守门）。
 
+pub mod agent_session;
 pub mod extensions;
 pub mod http;
 pub mod notify;
 pub mod pricing;
 pub mod relay;
+pub mod relay_agent;
 pub mod remote_notify;
 pub mod secrets;
 pub mod ssh_activity;

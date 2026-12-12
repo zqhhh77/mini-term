@@ -1428,6 +1428,8 @@ enum ProjectMenuAction {
     EditDescription,
     OpenInFolder,
     CopyAbsolutePath,
+    /// 新建非终端 GUI AI 会话([`crate::agent_session`])。
+    NewAgentSession,
     /// 「关联 SSH」弹窗([`crate::ssh_assoc`])。
     AssociateSsh,
     /// 项目环境变量弹窗([`crate::env_vars`])。
@@ -1451,6 +1453,7 @@ fn project_menu_actions(is_remote: bool) -> Vec<Option<ProjectMenuAction>> {
     out.push(Some(CopyAbsolutePath));
     if !is_remote {
         out.push(None);
+        out.push(Some(NewAgentSession));
         out.push(Some(AssociateSsh));
         out.push(Some(EnvVars));
         out.push(Some(Worktrees));
@@ -1782,6 +1785,66 @@ fn project_menu(
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                     },
                 )
+            }
+            ProjectMenuAction::NewAgentSession => {
+                let id = row.id.clone();
+                let drivers = {
+                    let s = store.read(cx);
+                    s.refresh_available_gui_drivers();
+                    s.available_gui_drivers()
+                };
+                match drivers.as_slice() {
+                    [] => MenuItem::new(t("projectList", "menu.newAgentSession"))
+                        .disabled(true)
+                        .tooltip(t("agentSession", "noAvailableGuiDriver"))
+                        .into(),
+                    [only] => {
+                        let driver = *only;
+                        menu::item(
+                            t("projectList", "menu.newAgentSession"),
+                            move |window, cx| {
+                                crate::agent_session::open_gui_session(
+                                    Some(id.clone()),
+                                    driver,
+                                    None,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                    }
+                    many => {
+                        let sub = many
+                            .iter()
+                            .map(|&driver| {
+                                let id = id.clone();
+                                let vendor = crate::agent_session::driver_vendor(driver);
+                                MenuItem::new(driver.label())
+                                    .icon(move |_, _| {
+                                        BrandIcon::new(Some(vendor))
+                                            .size(px(14.0))
+                                            .color(ui::text_primary())
+                                            .into_any_element()
+                                    })
+                                    .on_click(move |window, cx| {
+                                        crate::agent_session::open_gui_session(
+                                            Some(id.clone()),
+                                            driver,
+                                            None,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .into()
+                            })
+                            .collect();
+                        MenuItem::new(t("projectList", "menu.newAgentSession"))
+                            .submenu(sub)
+                            .into()
+                    }
+                }
             }
             ProjectMenuAction::AssociateSsh => {
                 let store = store.clone();
@@ -4937,7 +5000,7 @@ impl ProjectList {
             })
     }
 
-    /// 顶部栏头（严格保持 `ui::PANEL_HEADER_H = 30px`，与右侧工作台页签条底边线齐平）：
+    /// 顶部栏头（严格保持 `ui::PANEL_HEADER_H = 30px`，与右侧文档页工具栏底边线齐平）：
     /// 左侧标题 + 轻量计数胶囊，右侧精炼工具按钮组（筛选 / 全部折叠展开 / `+` 添加菜单）。
     fn render_list_header(
         &self,
@@ -4972,12 +5035,13 @@ impl ProjectList {
 
         div()
             .id("project-list-header")
+            .debug_selector(|| "project-list-header".into())
             .flex()
             .items_center()
             .justify_between()
             .gap(px(6.0))
             .px(px(10.0))
-            // 高度与右侧工作台页签条对齐(见 `ui::PANEL_HEADER_H`),不靠内衬凑
+            // 高度与右侧文档页工具栏对齐(见 `ui::PANEL_HEADER_H`),不靠内衬凑
             .h(px(ui::PANEL_HEADER_H))
             .flex_none()
             .border_b_1()
@@ -6320,6 +6384,7 @@ mod tests {
                 Some(OpenInFolder),
                 Some(CopyAbsolutePath),
                 None,
+                Some(NewAgentSession),
                 Some(AssociateSsh),
                 Some(EnvVars),
                 Some(Worktrees),

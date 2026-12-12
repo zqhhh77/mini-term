@@ -86,7 +86,7 @@ use layout::*;
 use motion::*;
 use popovers::*;
 use tab_bar::*;
-pub(crate) use tab_menu::{reopen_closed_menu_item, tab_menu};
+pub(crate) use tab_menu::{reopen_closed_compact_item, tab_menu};
 
 pub struct TerminalArea {
     store: Entity<AppStore>,
@@ -346,6 +346,16 @@ impl TerminalArea {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_area_bounds(&self) -> (gpui::Point<Pixels>, Size<Pixels>) {
+        (self.area_origin, self.area_size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tab_rect(&self, pane_id: &str) -> Option<Bounds<Pixels>> {
+        self.tab_rects.get(pane_id).copied()
+    }
+
     /// 键盘焦点落空(拿着焦点的终端 / 页签被关掉、弹窗把焦点还给了已经关掉的终端)之后接回来。
     /// Workspace 的 `on_focus_lost` 转过来,终端页与覆盖物两条判据由它带进来,去处见
     /// [`lost_focus_handoff`]:活动项目里该操作的那个终端,一个都不剩就落到 [`Self::focus_sink`]
@@ -362,12 +372,18 @@ impl TerminalArea {
             let project_id = store.active_project_id.clone();
             let pane = project_id.as_deref().and_then(|project_id| {
                 let pane_id = store.active_pane_id(project_id)?;
-                let has_terminal = store
+                let has_view = store
                     .project_state(project_id)
                     .and_then(|s| s.pane(&pane_id))
-                    .and_then(|p| p.pty_id)
-                    .is_some_and(|pty_id| store.terminal(pty_id).is_some());
-                Some((pane_id, has_terminal))
+                    .is_some_and(|p| {
+                        if let Some(sid) = p.agent_session_id.as_ref() {
+                            store.agent_view(sid).is_some()
+                        } else {
+                            p.pty_id
+                                .is_some_and(|pty_id| store.terminal(pty_id).is_some())
+                        }
+                    });
+                Some((pane_id, has_view))
             });
             (project_id, pane)
         };
@@ -636,26 +652,20 @@ impl Render for TerminalArea {
                         .text_size(ui::font_px(13.0))
                         .cursor_pointer()
                         .hover(|el| el.border_color(ui::accent()).text_color(ui::accent()))
-                        // 空态那颗按钮**也弹 shell 选择菜单**(`TerminalArea.tsx:32-46`
-                        // 的 `handleNewTabClick`,与 tab 栏那颗「+」逐字同形、同一份
-                        // `config.availableShells` 数据源、同一道 `<= 1` 闸)。
-                        // 唯一差别是 anchor:空态没有「当前 pane」可挨着放,传 None
-                        // (原版那边也是 `newTerminal(projectId)` 不带 targetPaneId)。
+                        // 空态那颗按钮与页签栏「+」共用同一套胶囊分组菜单（终端 / AI GUI / AI 启动器）
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            let (shells, launchers) =
+                            let data =
                                 pane_actions::new_terminal_menu_data(this.store.read(cx), &pid);
-                            if !pane_actions::should_show_new_terminal_menu(
-                                shells.len(),
-                                launchers.len(),
-                            ) {
+                            if !data.should_show_menu() {
                                 this.store.update(cx, |store, cx| {
                                     store.new_terminal(&pid, None, None, window, cx);
                                 });
                                 return;
                             }
-                            let mut entries = pane_actions::new_terminal_menu_entries(
-                                shells,
-                                launchers,
+                            let reopen = reopen_closed_compact_item(&this.store, &pid, cx);
+                            pane_actions::show_new_terminal_menu(
+                                click_position(event, window),
+                                data,
                                 {
                                     let store = this.store.clone();
                                     let pid = pid.clone();
@@ -664,6 +674,19 @@ impl Render for TerminalArea {
                                         store.update(cx, |store, cx| {
                                             store.new_terminal(&pid, Some(shell), None, window, cx);
                                         });
+                                    }
+                                },
+                                {
+                                    let pid = pid.clone();
+                                    move |driver, window, cx| {
+                                        crate::agent_session::open_gui_session(
+                                            Some(pid.clone()),
+                                            driver,
+                                            None,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 },
                                 {
@@ -678,11 +701,10 @@ impl Render for TerminalArea {
                                         });
                                     }
                                 },
+                                Some(reopen),
+                                window,
+                                cx,
                             );
-                            // 关光了终端才会停在这一页 —— 「误关了最后一个」正好在这里找回
-                            entries.push(menu::separator());
-                            entries.push(reopen_closed_menu_item(&this.store, &pid, cx));
-                            menu::show(click_position(event, window), entries, window, cx);
                         }))
                         .child(format!("+ {}", t("terminalArea", "newTerminal"))),
                 )

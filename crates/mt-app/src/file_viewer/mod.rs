@@ -142,6 +142,9 @@ pub use document::{LineEnding, normalize_to_lf, restore_line_ending};
 pub use file_kind::language_for;
 pub use git_gutter::git_change_key_bindings;
 pub use http::PreviewHttpClient;
+pub(crate) use image_pixels::{FrameGeom, PIXELATE_FROM, PixelTiles, paint_with_tile, visible_src};
+pub(crate) use image_view::{format_dimensions, format_zoom, step_zoom};
+pub(crate) use mermaid::{MermaidAsset, MermaidKey};
 pub use reveal::LineTarget;
 pub use sanitize::sanitize_session_markdown;
 
@@ -160,7 +163,7 @@ use images::{
     IMAGE_RELOAD_DEBOUNCE, ReloadDebounce, ViewerImage, ViewerImageHolds, evict_viewer_image,
     local_image_resource, release_viewer_images,
 };
-use mermaid::{MermaidKey, release_mermaid_assets};
+use mermaid::release_mermaid_assets;
 use preview::MdCache;
 use reveal::PendingReveal;
 use view_motion::{seg_tween, strip_tween};
@@ -366,6 +369,11 @@ fn save_error_text(err: &anyhow::Error) -> String {
     }
 }
 
+/// 工具栏内所有操作控件（保存 / 目录 / 注解 / 段控件 / 看图缩放）的统一高度。
+/// 工具栏总高 `ui::PANEL_HEADER_H`（30px，含 1px 底边线），22px 控件上下留 3.5px 呼吸空间，
+/// 与左栏「项目」栏头里的 22px 按钮保持同一节奏。
+pub(super) const TOOLBAR_CONTROL_H: f32 = 22.0;
+
 /// 工具栏文件名后面那枚编码徽标:只给非 UTF-8 的文件画(UTF-8 一切照旧,不添噪声)。
 /// 解码有损的画成警示色的「只读」,悬停说明原因。
 fn encoding_badge(encoding: TextEncoding) -> Option<gpui::Stateful<gpui::Div>> {
@@ -389,12 +397,14 @@ fn encoding_badge(encoding: TextEncoding) -> Option<gpui::Stateful<gpui::Div>> {
         div()
             .id("file-viewer-encoding")
             .flex_none()
-            .px(px(8.0))
-            .py(px(2.0))
+            .h(px(20.0))
+            .flex()
+            .items_center()
+            .px(px(6.0))
             .rounded(px(4.0))
             .border_1()
             .border_color(ui::border_default())
-            .text_size(ui::font_px(12.0))
+            .text_size(ui::font_px(11.0))
             .text_color(color)
             .tip(tip)
             .child(label),
@@ -405,12 +415,15 @@ fn encoding_badge(encoding: TextEncoding) -> Option<gpui::Stateful<gpui::Div>> {
 fn toolbar_outline_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px(px(10.0))
-        .py(px(4.0))
+        .h(px(TOOLBAR_CONTROL_H))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(8.0))
         .rounded(px(4.0))
         .border_1()
         .border_color(ui::border_default())
-        .text_size(ui::font_px(12.0))
+        .text_size(ui::font_px(11.5))
         .text_color(ui::text_muted())
         .cursor_pointer()
         .hover(|el| {
@@ -497,7 +510,11 @@ pub struct FileViewer {
     /// 看图页签放大后的像素格贴图(见 [`image_pixels`])。`RefCell` 的理由同上;
     /// 画过的贴图纹理在换下时与页签关闭时(`on_release`)放。
     pixel_tiles: RefCell<image_pixels::PixelTiles>,
-    /// 点开的 mermaid 图表放大浮层(见 [`crate::image_lightbox`])。整窗遮罩由
+    /// 本地 Markdown `TextView` 用的图片插件(列表 / 引用 / 表格 / 内联图与纯 HTML `<img>`
+    /// 统一走 `ViewerImage` 并支持点击打开放大浮层)。在 `new` 里只建一份,跨帧克隆修订号
+    /// 不变,`TextView` 不会每帧重解析。远程 Markdown 不挂它。
+    md_image_extensions: gpui_component::text::MarkdownExtensions,
+    /// 点开的 Markdown 图片 / Mermaid 图表放大浮层(见 [`crate::image_lightbox`])。整窗遮罩由
     /// 它自己 `deferred` 画,这里只持有实体、在根上 `child` 出来;关闭 = 丢实体。
     lightbox: Option<Entity<ImageLightbox>>,
     _lightbox_sub: Option<Subscription>,
@@ -628,6 +645,7 @@ impl FileViewer {
             _image_reload_task: None,
             image_view: RefCell::new(ImageView::default()),
             pixel_tiles: RefCell::default(),
+            md_image_extensions: preview::md_image_extensions(cx.weak_entity()),
             lightbox: None,
             _lightbox_sub: None,
             preview_scroll: ScrollHandle::new(),
@@ -1544,6 +1562,10 @@ impl FileViewer {
     /// 平移都管不住它。程序切换(搜索跳行、Ctrl+F 先露源码)两样都直接到位。
     fn set_preview(&mut self, preview: bool, animate: bool) {
         self.preview = preview;
+        if !preview {
+            self.lightbox = None;
+            self._lightbox_sub = None;
+        }
         if !animate {
             self.preview_seg = seg_tween(preview);
             self.preview_strip = strip_tween(preview);
@@ -1678,25 +1700,31 @@ impl FileViewer {
             .and_then(|result| encoding_badge(result.encoding));
 
         div()
+            .id("file-viewer-toolbar")
+            .debug_selector(|| "file-viewer-toolbar".into())
             .flex()
             .items_center()
             .justify_between()
-            .px(px(16.0))
-            .py(px(12.0))
+            .gap(px(12.0))
+            // 高度与左栏「项目」标题行对齐(见 `ui::PANEL_HEADER_H`),不靠内衬凑
+            .h(px(ui::PANEL_HEADER_H))
+            .px(px(12.0))
             .border_b_1()
             .border_color(ui::border_subtle())
             .flex_none()
             .child(
                 div()
                     .flex()
+                    .flex_1()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .min_w(px(0.0))
-                    .child(FileIcon::new(&name, false, false).size(px(16.0)))
+                    .child(FileIcon::new(&name, false, false).size(px(14.0)))
                     .child(
                         div()
                             .flex_none()
-                            .text_size(ui::font_px(15.0))
+                            .text_size(ui::font_px(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(ui::accent())
                             .child(name),
                     )
@@ -1728,7 +1756,7 @@ impl FileViewer {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .flex_none()
                     // 看图页签的缩放控件(见 `image_view`;图还没画出来时不出)
                     .children(self.render_image_controls(cx))
@@ -1741,6 +1769,10 @@ impl FileViewer {
                         };
                         el.child(if dirty && !saving {
                             ui::primary_button("file-viewer-save", label)
+                                .h(px(TOOLBAR_CONTROL_H))
+                                .py(px(0.0))
+                                .px(px(8.0))
+                                .text_size(ui::font_px(11.5))
                                 .on_click(
                                     cx.listener(|this, _: &ClickEvent, _window, cx| this.save(cx)),
                                 )
@@ -1748,12 +1780,15 @@ impl FileViewer {
                         } else {
                             // 干净 / 保存中 = 不可点(原版 `disabled={!dirty || saving}`)
                             div()
-                                .px(px(10.0))
-                                .py(px(4.0))
+                                .h(px(TOOLBAR_CONTROL_H))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(8.0))
                                 .rounded(px(4.0))
                                 .border_1()
                                 .border_color(ui::border_default())
-                                .text_size(ui::font_px(12.0))
+                                .text_size(ui::font_px(11.5))
                                 .text_color(ui::text_muted())
                                 .child(label)
                                 .into_any_element()
@@ -1859,9 +1894,11 @@ impl FileViewer {
             div()
                 .id(id)
                 .relative()
-                .px(px(10.0))
-                .py(px(4.0))
-                .text_size(ui::font_px(12.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .text_size(ui::font_px(11.5))
                 .cursor_pointer()
                 .when(active && slider.is_none(), |el| el.bg(ui::accent()))
                 .text_color(ink)
@@ -1878,8 +1915,8 @@ impl FileViewer {
                         },
                         |_, _, _, _| {},
                     )
-                    // 钉住 inset:段是 block 带 padding、探针排在字后面,不写会按静态位置
-                    // 落到字的下方、右移一个 padding(两段同偏、相减抵掉,但别靠它)
+                    // 钉住 inset:段是 flex 容器带 padding、探针排在字后面,不写会按静态位置
+                    // 落到字的旁边、偏一个 padding(两段同偏、相减抵掉,但别靠它)
                     .absolute()
                     .top_0()
                     .left_0()
@@ -1889,6 +1926,7 @@ impl FileViewer {
 
         div()
             .relative()
+            .h(px(TOOLBAR_CONTROL_H))
             .flex()
             .rounded(px(4.0))
             .border_1()

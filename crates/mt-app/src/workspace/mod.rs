@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -18,24 +20,27 @@ use crate::git::{diff as git_diff, history as git_history, panel as git_panel};
 use crate::i18n::{t, tr};
 use crate::project_list::ProjectList;
 use crate::session_panel::SessionPanel;
-use crate::store::{AppStore, DoneScope, StoreEvent};
+use crate::store::{AppStore, ConfigSection, DoneScope, StoreEvent};
+use crate::taskbar_badge::{
+    TaskbarBadge, TaskbarBadgeController, TaskbarBadgeEvent, TaskbarJumpTarget,
+};
 use crate::terminal_area::TerminalArea;
 use crate::title_bar::TitleBar;
 use crate::tray::{Tray, TrayEvent};
 use crate::tree::SplitDirection;
 use crate::usage_panel::UsagePanel;
-use crate::workbench_area::WorkbenchArea;
+use crate::workbench_area::{WorkbenchArea, WorkbenchTabBar};
 use crate::{
     ClosePane, CloseTerminalTab, FocusDown, FocusLeft, FocusRight, FocusUp, GlobalSearch,
-    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewTerminal, NextPane,
-    OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
+    JumpAttention, MarkerNext, MarkerPrev, MoveTabLeft, MoveTabRight, NewAgentSession, NewTerminal,
+    NextPane, OpenTerminalSettings, PrevPane, QuickOpenFile, RenamePane, ReopenClosedTerminal,
     ResizeSplitDown, ResizeSplitLeft, ResizeSplitRight, ResizeSplitUp, SelectPane, SplitDown,
     SplitRight, SwitchProject, TerminalSearch, ToggleCommandLibrary, ToggleGit, ToggleMaximizePane,
     ToggleMiddleColumn, ToggleSessions, ToggleUsage, ToggleWorkbenchPage, activity_bar,
     app_data_dir, dialog_host, file_tree, frost, menu, mobile_panel, modal, motion, motion_kit,
     native_view, notify, overlay, overlay_motion, pane_actions, project_list, project_switcher,
-    prompt, quick_open, redraw, search_modal, settings, ssh_panel, store, terminals_panel, toast,
-    tray, ui, update_check, update_dialog, workbench_area,
+    prompt, quick_open, redraw, search_modal, settings, ssh_panel, store, taskbar_badge,
+    terminals_panel, toast, tray, ui, update_check, update_dialog, workbench_area,
 };
 
 mod actions;
@@ -118,8 +123,67 @@ struct MiddleMotion {
 /// 中栏最小/最大宽度,与 `h_resizable` 的 `size_range` 保持唯一真相源。
 const MIDDLE_MIN_WIDTH: f32 = 180.0;
 const MIDDLE_MAX_WIDTH: f32 = 700.0;
+/// 中栏上下两块(项目列表 / 文件树)的最小高度,与 `v_resizable` 的 `size_range` 保持唯一真相源。
+const MIDDLE_TOP_MIN_HEIGHT: f32 = 100.0;
+const MIDDLE_BOTTOM_MIN_HEIGHT: f32 = 120.0;
 /// 右侧工作区最少留出的安全宽度(与 `gpui-base` `PANEL_MIN_SIZE` 一致)。
 const MIDDLE_RIGHT_RESERVE: f32 = 100.0;
+
+/// 中栏下段「文件」块开合时的竖向平滑过渡（见 [`file_tree_animated_height`]）。
+struct FileTreeMotion {
+    expanding: bool,
+    /// 本次开合起止两端「展开态」的文件块高度（像素）。
+    expanded_h: f32,
+    progress: mt_ui::motion::ValueTween,
+}
+
+/// 算中栏下段「文件」块在展开态下的目标高度（像素）。
+///
+/// - 刚从展开态点收起时，`live_bottom` 是 `v_resizable` 这一帧真实的分栏高度，直接沿用；
+/// - 从折叠态点展开（或动画未播完前还没量出 `live_bottom`）时，按中栏实际高度扣掉持久化
+///   的上方项目块高度（同样钳到两块各自最小高度），与落定后 `v_resizable` 的播种高度一致；
+/// - 首帧中栏高度尚未量出时回落到落盘/默认下段高度。
+fn file_tree_expanded_height(
+    middle_h: f32,
+    saved_top: f64,
+    saved_bottom: f64,
+    live_bottom: Option<f32>,
+) -> f32 {
+    let min_h = file_tree::HEADER_HEIGHT;
+    if let Some(live) = live_bottom
+        && live.is_finite()
+        && live >= min_h
+    {
+        return live;
+    }
+    if middle_h.is_finite() && middle_h > MIDDLE_TOP_MIN_HEIGHT + min_h {
+        let max_top = (middle_h - MIDDLE_BOTTOM_MIN_HEIGHT).max(MIDDLE_TOP_MIN_HEIGHT);
+        let top = (saved_top as f32).clamp(MIDDLE_TOP_MIN_HEIGHT, max_top);
+        return (middle_h - top).max(min_h);
+    }
+    (saved_bottom as f32)
+        .max(MIDDLE_BOTTOM_MIN_HEIGHT)
+        .max(min_h)
+}
+
+/// 文件块竖向折叠 / 展开这一帧的可视高度（像素）：收起从 `expanded_h` 收到
+/// [`file_tree::HEADER_HEIGHT`]，展开反向。**纯函数**，端点精确且半路掉头严格连续。
+fn file_tree_animated_height(expanded_h: f32, expanding: bool, progress: f32) -> f32 {
+    let collapsed_h = file_tree::HEADER_HEIGHT;
+    let exp = expanded_h.max(collapsed_h);
+    let p = progress.clamp(0.0, 1.0);
+    if expanding {
+        if p >= 1.0 {
+            exp
+        } else {
+            collapsed_h + (exp - collapsed_h) * p
+        }
+    } else if p >= 1.0 {
+        collapsed_h
+    } else {
+        exp - (exp - collapsed_h) * p
+    }
+}
 
 /// 中栏最终目标宽度(像素):流内推拉动画与落定后的 `h_resizable` 第 0 栏共用此值,
 /// 保证动画末帧与静止态严格 0px 宽差。
@@ -396,6 +460,12 @@ pub(crate) struct Workspace {
     middle_motion: Option<MiddleMotion>,
     /// 上一帧中栏开着没有(`None` = 还没画过:首帧只记下,不播)。
     middle_seen: Option<bool>,
+    /// 中栏下段「文件」块开合的竖向过渡(见 [`FileTreeMotion`])。
+    file_tree_motion: Option<FileTreeMotion>,
+    /// 上一帧文件块是否折叠(`None` = 首帧只记下,不播)。
+    file_tree_collapsed_seen: Option<bool>,
+    /// 中栏容器最近一次 prepaint 量到的高度(像素)，给折叠态重新展开时算目标高度。
+    middle_column_height: Rc<Cell<f32>>,
     /// 抽屉左缘正在被拖。`Some` 期间宽度由本结构自持,松手才落盘。
     drawer_drag: Option<DrawerDrag>,
     /// Git 抽屉左侧「提交详情」栏的左缘正在被拖(同上,松手才落盘)。
@@ -420,15 +490,21 @@ pub(crate) struct Workspace {
     /// 每帧现判 —— 在弹窗里忽略、在「关于」里不再忽略,按钮即刻跟着变)。放 `Arc` 里:
     /// 带着发布说明正文,每帧交给按钮闭包时不整份复制。
     update_release: Option<Arc<crate::update_check::ReleaseInfo>>,
+    /// 当前后台版本自检所用的预览版频道开关:设置里切了该项即按新频道重查。
+    update_check_include_prerelease: bool,
     /// 上一次收到关闭快捷键的时刻,判按住不放的连发用
     /// (见 [`pane_actions::swallows_close_hotkey`])。
     last_close_hotkey: Option<std::time::Instant>,
     /// 系统托盘(状态灯 + 项目菜单)。**drop 即摘图标**,所以必须由 Workspace
     /// 持有而不是丢进全局:窗口没了托盘也就该没了。
     tray: Tray,
+    /// Windows 任务栏图标角标(感叹号黄色 / 旋转黄色 / 绿色 / 无)与点击定位。
+    /// 与系统托盘同源聚合,**drop 即摘角标与子类化**。
+    taskbar_badge: TaskbarBadgeController,
     /// 启动版本自检的那条任务(丢了句柄它就被取消)。
     _update_check: Task<()>,
     _tray_pump: Task<()>,
+    _taskbar_pump: Task<()>,
     _activation: Subscription,
     /// 窗口大小/位置的观察者 —— 拖动缩放期间每帧回调,由 store 那边的防抖收口。
     _window_bounds: Subscription,
@@ -449,7 +525,16 @@ impl Workspace {
     ) -> Self {
         // 根视图按 `touches_workspace` 细粒度订阅:三栏几何、活动项目、状态灯、未读数、
         // 外观与设置变化才重画;屏蔽 OSC 标题 / 焦点 pane / 文件树展开等高频无关事件。
-        cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
+        cx.subscribe(&store, |this, store, event: &StoreEvent, cx| {
+            if matches!(event, StoreEvent::Config(ConfigSection::Settings)) {
+                let next = update_check::resolve_include_prerelease(
+                    store.read(cx).config().include_prerelease_updates,
+                    env!("CARGO_PKG_VERSION"),
+                );
+                if next != this.update_check_include_prerelease {
+                    this.refresh_update_check(next, cx);
+                }
+            }
             if event.touches_workspace() {
                 cx.notify();
             }
@@ -487,7 +572,6 @@ impl Workspace {
         })
         .detach();
 
-        let title_bar = cx.new(|cx| TitleBar::new(store.clone(), cx));
         let project_list = cx.new(|cx| ProjectList::new(store.clone(), cx));
         // 列表之外的切项目入口(标题栏 / 托盘 / toast …)经它在列表里揭示新项目
         project_list::install(project_list.clone(), cx);
@@ -507,6 +591,8 @@ impl Workspace {
         let workbench_area =
             cx.new(|cx| WorkbenchArea::new(store.clone(), terminal_area.clone(), cx));
         workbench_area::install(workbench_area.clone(), cx);
+        let workbench_tab_bar = cx.new(|cx| WorkbenchTabBar::new(workbench_area.clone(), cx));
+        let title_bar = cx.new(|cx| TitleBar::new(store.clone(), workbench_tab_bar, cx));
         // 文件树高亮当前文件页签那一行:工作区换了活动页签要叫它重画(文件树先建,这里补订阅)
         file_tree.update(cx, |tree, cx| tree.observe_workbench(&workbench_area, cx));
         let terminals_panel = cx.new(|cx| terminals_panel::TerminalsPanel::new(store.clone(), cx));
@@ -523,13 +609,14 @@ impl Workspace {
         let store_for_focus = store.clone();
         let activation = cx.observe_window_activation(window, move |_, window, cx| {
             let active = window.is_window_active();
+            // 先重探一次「减少动画」,再推进焦点事件触发托盘 / 任务栏角标同步,
+            // 保证切回窗口时旋转角标节拍立即跟着新设置走。
+            let motion_changed = active && motion::refresh(cx);
             store_for_focus.update(cx, |store, cx| store.set_window_focused(active, cx));
             // 终端重绘的节拍跟着前后台切档:后台默认按 5fps 画就够了,挂着 AI 跑、
             // 人切去别的窗口时按满帧重绘整窗是纯浪费。见 `crate::redraw`。
             redraw::set_window_active(active, cx);
-            // 顺手重探一次「减少动画」:用户多半是切到系统设置里改完再切回来的。
-            // 变了才刷窗口(闪烁类动画的挂/摘只发生在 render 里)。
-            if active && motion::refresh(cx) {
+            if motion_changed {
                 cx.refresh_windows();
             }
         });
@@ -558,6 +645,22 @@ impl Workspace {
             }
         });
 
+        // Windows 任务栏图标角标 + 左键点击定位(只在角标待确认 / 已完成、窗口从后台被唤起时跳,
+        // 判据见 `taskbar_badge` 模块注释)。
+        let (taskbar_badge, mut taskbar_events) = TaskbarBadgeController::start(window);
+        let taskbar_pump = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = taskbar_events.next().await {
+                if this
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.on_taskbar_badge_event(event, window, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+
         // 把焦点记到当前 pane 上。此刻 PTY 还没补(启动补 PTY 排在首帧之后,见
         // `main` 末尾),`focus_pane` 只能先记下 `focused_pane_id`;终端实体建出来后
         // 由那一段再调一次 `focus_pane` 把键盘焦点真正落上去。
@@ -577,21 +680,14 @@ impl Workspace {
 
         // 启动版本自检(audit #30)。原版在拿到版本号之后立刻 `checkForUpdate(ver)`
         // 并 `.catch(() => {})`(`App.tsx:273-281`)—— 每次启动查一次、失败静默、
-        // 没有开关(「忽略此版本」是后加的,在渲染端判,见 `update_release`)。网络调用经共享
-        // 异步 HTTP 客户端跑在 `mt-async-io` 运行时上,回主线程只改一个字段。
-        let update_check = cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async {
-                    crate::update_check::newer_release(env!("CARGO_PKG_VERSION")).await
-                })
-                .await;
-            let Some(release) = found else { return };
-            let _ = this.update(cx, |workspace: &mut Self, cx| {
-                workspace.update_release = Some(Arc::new(release));
-                cx.notify();
-            });
-        });
+        // 频道按设置页「接收预览版更新」(缺省跟随当前运行版本)过滤,「忽略此版本」在渲染端判
+        // (见 `update_release`)。网络调用经共享异步 HTTP 客户端跑在 `mt-async-io` 运行时上,
+        // 回主线程只改一个字段。
+        let update_check_include_prerelease = update_check::resolve_include_prerelease(
+            store.read(cx).config().include_prerelease_updates,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let update_check = Self::spawn_update_check(update_check_include_prerelease, cx);
 
         let ai_status_dot = cx.new(|_| {
             activity_bar::CornerDotView::new(
@@ -640,6 +736,9 @@ impl Workspace {
             update_dot,
             middle_motion: None,
             middle_seen: None,
+            file_tree_motion: None,
+            file_tree_collapsed_seen: None,
+            middle_column_height: Rc::new(Cell::new(0.0)),
             drawer_drag: None,
             detail_drag: None,
             usage_open: false,
@@ -648,10 +747,13 @@ impl Workspace {
             frost: None,
             frost_task: None,
             update_release: None,
+            update_check_include_prerelease,
             last_close_hotkey: None,
             tray,
+            taskbar_badge,
             _update_check: update_check,
             _tray_pump: tray_pump,
+            _taskbar_pump: taskbar_pump,
             _activation: activation,
             _window_bounds: window_bounds,
         };
@@ -659,6 +761,39 @@ impl Workspace {
         // 布局里本来就可能有跑着的 AI 会话。
         workspace.sync_tray(cx);
         workspace
+    }
+
+    fn spawn_update_check(include_prerelease: bool, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::update_check::fetch_latest_release(include_prerelease).await
+                })
+                .await;
+            let Ok(latest) = result else { return };
+            let found = crate::update_check::pick_newer(latest, env!("CARGO_PKG_VERSION"));
+            let _ = this.update(cx, |workspace: &mut Self, cx| {
+                if workspace.update_check_include_prerelease != include_prerelease {
+                    return;
+                }
+                workspace.update_release = found.map(Arc::new);
+                cx.notify();
+            });
+        })
+    }
+
+    fn refresh_update_check(&mut self, include_prerelease: bool, cx: &mut Context<Self>) {
+        self.update_check_include_prerelease = include_prerelease;
+        if !include_prerelease
+            && self
+                .update_release
+                .as_ref()
+                .is_some_and(|release| release.is_prerelease())
+        {
+            self.update_release = None;
+        }
+        self._update_check = Self::spawn_update_check(include_prerelease, cx);
     }
 
     /// 一颗 Activity Bar 按钮的 enter / leave。热身前排一次 500ms 计时;
@@ -731,22 +866,97 @@ impl Workspace {
         }
     }
 
-    /// 把 store 的当前状态压成一份托盘快照推下去(`store.ts::syncTrayStatus`)。
+    /// 把 store 的当前状态压成一份托盘快照 + 任务栏角标推下去(`store.ts::syncTrayStatus`)。
     ///
     /// done 判据取 [`DoneScope::Unread`] —— 与标题栏胶囊的 `All` **有意不同**:
-    /// 托盘绿灯是「有你还没看过的回答」,窗口一聚焦就该灭;标题栏那颗灯不看焦点。
+    /// 托盘绿灯与任务栏绿标都是「有你还没看过的回答」,窗口一聚焦就该灭;标题栏那颗灯不看焦点。
+    ///
+    /// 任务栏角标连同它代表的 pane 一起推下去:点任务栏图标时窗口一聚焦未读就清,
+    /// 跳转目标只能趁现在算好(见 `taskbar_badge` 模块注释「点击快照」)。
     fn sync_tray(&mut self, cx: &mut App) {
-        let snapshot = {
+        let (snapshot, badge, target) = {
             let store = self.store.read(cx);
             let config = store.config();
-            tray::build_snapshot(
+            let projects = store.ai_projects(DoneScope::Unread);
+            let snapshot = tray::build_snapshot(
                 config.tray_status_enabled.unwrap_or(true),
                 store.window_focused(),
-                &store.ai_projects(DoneScope::Unread),
+                &projects,
                 config.tray_max_projects.unwrap_or(5) as usize,
-            )
+            );
+            let badge = taskbar_badge::badge_from_projects(&projects);
+            // 只有黄叹号 / 绿对勾点下去才跳,其余档位不必算目标
+            let target = matches!(badge, TaskbarBadge::Attention | TaskbarBadge::Done)
+                .then(|| store.taskbar_badge_target())
+                .flatten()
+                .map(|(project_id, pane_id)| TaskbarJumpTarget {
+                    project_id,
+                    pane_id,
+                });
+            (snapshot, badge, target)
         };
         self.tray.push(snapshot);
+        self.taskbar_badge.push(badge, target);
+    }
+
+    /// 点任务栏图标把窗口从后台唤起、且那一刻角标是待确认 / 已完成:跳到角标代表的 pane。
+    /// 该不该跳在子类化回调里按点击那一刻判过了(见 `taskbar_badge` 模块注释),
+    /// 这里只剩 `trayClickFocus` 这道开关。
+    fn on_taskbar_badge_event(
+        &mut self,
+        event: TaskbarBadgeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TaskbarBadgeEvent::Jump(target) => {
+                if !self
+                    .store
+                    .read(cx)
+                    .config()
+                    .tray_click_focus
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                self.jump_to_taskbar_target(&target, window, cx);
+            }
+        }
+    }
+
+    /// 跳到任务栏角标在点击那一刻代表的 pane。点下去到这里之间那个 pane 可能已经关了 ——
+    /// 项目还在就把项目切过去,不让这一下没反应。
+    fn jump_to_taskbar_target(
+        &mut self,
+        target: &TaskbarJumpTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (pane_alive, project_alive) = {
+            let store = self.store.read(cx);
+            (
+                store
+                    .project_state(&target.project_id)
+                    .and_then(|state| state.panel_id_of_pane(&target.pane_id))
+                    .is_some(),
+                store.project(&target.project_id).is_some(),
+            )
+        };
+        if pane_alive {
+            self.store.update(cx, |store, cx| {
+                store.jump_to_pane(&target.project_id, &target.pane_id, window, cx);
+            });
+            self.workbench_area
+                .update(cx, |area, cx| area.activate_terminal(window, cx));
+        } else if project_alive {
+            self.store.update(cx, |store, cx| {
+                store.set_active_project(&target.project_id, cx)
+            });
+        } else {
+            return;
+        }
+        // 跳过去的项目在「项目」块里也得看得见(折叠组里 / 可视区外)
+        project_list::reveal(&target.project_id, cx);
     }
 
     /// 托盘上的一次交互。
@@ -798,8 +1008,7 @@ impl Workspace {
             return false;
         };
         self.store.update(cx, |store, cx| {
-            store.set_active_project(&project_id, cx);
-            store.activate_pane(&project_id, &pane_id, window, cx);
+            store.jump_to_pane(&project_id, &pane_id, window, cx);
         });
         self.workbench_area
             .update(cx, |area, cx| area.activate_terminal(window, cx));
@@ -843,14 +1052,29 @@ impl Workspace {
         });
     }
 
+    /// 终端页内让路判定：覆盖物照旧让路；若焦点在 GUI Agent Session 自己的 Composer
+    /// 输入框内，**不让路**给 tab/分屏/抽屉类全局快捷键（只在焦点落在**别处**的输入框如
+    /// 弹窗、Git 提交框、文件树改名框时让路）。与文档页 `active_tab_contains_focus` 同口径。
+    pub(super) fn yields_to_overlay_outside_agent(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if !overlay::allows(overlay::Yield::ToOverlay) {
+            return true;
+        }
+        window.has_focused_input(cx) && !self.store.read(cx).agent_view_contains_focus(window, cx)
+    }
+
     /// Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+` / Ctrl+Shift+T·W·D·E 这一刻落在哪一页。
     ///
-    /// 终端页照旧走 [`yields_to_overlay`]。文件页的编辑器本身是 `Input`,套那道「焦点在
-    /// 输入框里就让路」的闸,这几个键在文件页上就全废了 —— 改成只在焦点落在**别处**的输入框
+    /// 终端页走 [`Self::yields_to_overlay_outside_agent`]：焦点在普通终端或 GUI Agent
+    /// 会话 Composer 里都能正常切 tab / 分屏 / 关闭。文件页的编辑器本身是 `Input`,
+    /// 套「焦点在输入框里就让路」的闸这几个键会全废 —— 只在焦点落在**别处**的输入框
     /// (Git 提交框、文件树改名框……)里时让路,覆盖物照旧让路。
     fn hotkey_page(&self, window: &mut Window, cx: &mut App) -> HotkeyPage {
         if self.terminal_page_active(cx) {
-            return if yields_to_overlay(window, cx) {
+            return if self.yields_to_overlay_outside_agent(window, cx) {
                 HotkeyPage::Yield
             } else {
                 HotkeyPage::Terminal
@@ -891,7 +1115,7 @@ impl Workspace {
             .child(
                 resizable_panel()
                     .size(px(middle[0] as f32))
-                    .size_range(px(100.0)..Pixels::MAX)
+                    .size_range(px(MIDDLE_TOP_MIN_HEIGHT)..Pixels::MAX)
                     // 两块都套 view 级缓存(判据见 [`cached_panel`]):内容全从
                     // store 来、各自 `cx.observe(&store)`,终端刷屏那一拍不该带着
                     // 它们重跑 render。占位样式与两者 render 根节点的
@@ -903,7 +1127,7 @@ impl Workspace {
             )
             .child(
                 resizable_panel()
-                    .size_range(px(120.0)..Pixels::MAX)
+                    .size_range(px(MIDDLE_BOTTOM_MIN_HEIGHT)..Pixels::MAX)
                     .child(cached_panel(
                         &self.file_tree,
                         StyleRefinement::default().size_full(),

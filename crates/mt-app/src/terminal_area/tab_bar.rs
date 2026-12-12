@@ -293,12 +293,14 @@ pub(super) fn tab_label(
 ///
 /// `status` 是调用方画好的状态灯(`light != Idle` 时必给):ai-working 那颗要挂进
 /// 宿主的 [`crate::spin_dot::SpinDots`],转圈的低频泵才只 notify 它、不连带整个终端区。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tab_icon_slot(
     pane_id: &str,
     light: StatusLight,
     status: Option<AnyElement>,
     ssh_connected: Option<&str>,
     shell_name: &str,
+    is_agent: bool,
     is_active: bool,
     contrast: Hsla,
 ) -> impl IntoElement {
@@ -328,6 +330,14 @@ pub(super) fn tab_icon_slot(
         )
         .child(if light != StatusLight::Idle {
             status.unwrap_or_else(|| ui::status_dot(light).into_any_element())
+        } else if is_agent {
+            VectorIcon::new(crate::agent_session::ICON_SPARKLE, px(12.0))
+                .ink(if is_active {
+                    ui::accent()
+                } else {
+                    ui::text_muted()
+                })
+                .into_any_element()
         } else if show_ssh {
             ui::ssh_connected_dot().into_any_element()
         } else {
@@ -702,6 +712,7 @@ impl TerminalArea {
                     status_dots.get_mut(idx).and_then(Option::take),
                     pane.ssh_connected.as_deref(),
                     &pane.shell_name,
+                    pane.is_agent(),
                     is_active,
                     // fish 的眼睛是挖空语义,给它 chip 的底色
                     if chip_elevated {
@@ -847,7 +858,7 @@ impl TerminalArea {
             .text_size(ui::font_px(12.0))
             .child(strip);
 
-        // 新建终端(在滚动区外,页签再多也停在视野里)
+        // 新建终端 / AI 会话 `+`（在滚动区外，页签再多也停在视野里）
         let pid_new = project_id.to_string();
         let anchor_new = active.id.clone();
         let new_btn = div()
@@ -867,23 +878,22 @@ impl TerminalArea {
                 el.bg(ui::with_alpha(ui::text_muted(), 0.12))
                     .text_color(ui::accent())
             })
-            // 左键单击**直接弹 shell 选择菜单**(不是长按、不是下拉箭头);
-            // 只有一个 shell 时不弹 —— 否则单 shell 用户每次多点一下
-            // (`PaneGroup.tsx:218-232` 那道 `<= 1` 的闸)
+            // 左键单击直接弹「终端 / AI 会话 (GUI) / AI 启动器」胶囊分组菜单；
+            // 仅剩唯一选项时（如远程项目单 shell）直开，不多点一下。
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 // 与 tab 同理:别让这一下冒到 tab 栏的「双击空白处最大化」上
                 cx.stop_propagation();
-                let (shells, launchers) =
-                    pane_actions::new_terminal_menu_data(this.store.read(cx), &pid_new);
-                if !pane_actions::should_show_new_terminal_menu(shells.len(), launchers.len()) {
+                let data = pane_actions::new_terminal_menu_data(this.store.read(cx), &pid_new);
+                if !data.should_show_menu() {
                     this.store.update(cx, |store, cx| {
                         store.new_terminal(&pid_new, None, Some(anchor_new.clone()), window, cx);
                     });
                     return;
                 }
-                let mut entries = pane_actions::new_terminal_menu_entries(
-                    shells,
-                    launchers,
+                let reopen = reopen_closed_compact_item(&this.store, &pid_new, cx);
+                pane_actions::show_new_terminal_menu(
+                    click_position(event, window),
+                    data,
                     {
                         let store = this.store.clone();
                         let (pid, anchor) = (pid_new.clone(), anchor_new.clone());
@@ -892,6 +902,19 @@ impl TerminalArea {
                             store.update(cx, |store, cx| {
                                 store.new_terminal(&pid, Some(shell), Some(anchor), window, cx);
                             });
+                        }
+                    },
+                    {
+                        let (pid, anchor) = (pid_new.clone(), anchor_new.clone());
+                        move |driver, window, cx| {
+                            crate::agent_session::open_gui_session(
+                                Some(pid.clone()),
+                                driver,
+                                Some(anchor.clone()),
+                                false,
+                                window,
+                                cx,
+                            );
                         }
                     },
                     {
@@ -910,12 +933,13 @@ impl TerminalArea {
                             });
                         }
                     },
+                    Some(reopen),
+                    window,
+                    cx,
                 );
-                entries.push(menu::separator());
-                entries.push(reopen_closed_menu_item(&this.store, &pid_new, cx));
-                menu::show(click_position(event, window), entries, window, cx);
             }))
             .child("+");
+
         // 「+」钮跟着页签区的宽度挪:新建 / 关闭让它挪位时同样从旧位置滑过来(见 [`fx`]);
         // 页签多到溢出、随窗口宽度挪的不补间(那一帧没上膛)
         bar = bar.child(fx::flip_slot(

@@ -166,6 +166,7 @@ void main() {
               header: 'Confirm',
               question: 'Deploy now?',
               multiSelect: false,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'Yes', description: 'Proceed'),
                 UiQuestionOption(label: 'No', description: 'Wait'),
@@ -179,6 +180,7 @@ void main() {
         questionActive: true,
         questionAnswered: false,
         answeredLabels: [],
+        approvalActive: false,
       );
 
       await tester.pumpWidget(
@@ -286,6 +288,7 @@ void main() {
               header: 'Mode',
               question: 'Pick one mode',
               multiSelect: false,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'Fast', description: ''),
                 UiQuestionOption(label: 'Safe', description: ''),
@@ -295,6 +298,7 @@ void main() {
               header: 'Modules',
               question: 'Select modules to enable',
               multiSelect: true,
+              allowOther: false,
               options: [
                 UiQuestionOption(label: 'Auth', description: ''),
                 UiQuestionOption(label: 'Metrics', description: ''),
@@ -308,6 +312,7 @@ void main() {
         questionActive: true,
         questionAnswered: false,
         answeredLabels: [],
+        approvalActive: false,
       );
 
       await tester.pumpWidget(
@@ -399,6 +404,7 @@ void main() {
                 header: '',
                 question: 'Ship it?',
                 multiSelect: false,
+                allowOther: false,
                 options: [
                   UiQuestionOption(label: 'Yes', description: ''),
                   UiQuestionOption(label: 'No', description: ''),
@@ -449,6 +455,7 @@ void main() {
             header: '',
             question: 'Continue?',
             multiSelect: false,
+            allowOther: false,
             options: [
               UiQuestionOption(label: 'Yes', description: ''),
               UiQuestionOption(label: 'No', description: ''),
@@ -490,6 +497,7 @@ void main() {
           header: 'H1',
           question: 'First?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'A', description: ''),
             UiQuestionOption(label: 'B', description: ''),
@@ -500,6 +508,7 @@ void main() {
           header: 'H2',
           question: 'Second?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'C', description: ''),
             UiQuestionOption(label: 'D', description: ''),
@@ -550,6 +559,7 @@ void main() {
           header: 'H1',
           question: 'First?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'A', description: ''),
             UiQuestionOption(label: 'B', description: ''),
@@ -560,6 +570,7 @@ void main() {
           header: 'H2',
           question: 'Second?',
           multiSelect: false,
+          allowOther: false,
           options: [
             UiQuestionOption(label: 'C', description: ''),
             UiQuestionOption(label: 'D', description: ''),
@@ -616,32 +627,94 @@ void main() {
   });
 
   group('stage 2 pure logic & widgets', () {
-    test(r'detectAssistTrigger parses @ / $ at start or after whitespace only', () {
+    test(r'detectAssistTrigger parses @ / $ with path and currency exclusions',
+        () {
       final f1 = detectAssistTrigger('@src/ma', 7);
       expect(f1?.kind, AssistTriggerKind.file);
       expect(f1?.query, 'src/ma');
 
       final s1 = detectAssistTrigger('run /td', 7);
-      expect(s1?.kind, AssistTriggerKind.skill);
+      expect(s1?.kind, AssistTriggerKind.slash);
       expect(s1?.query, 'td');
+      expect(s1?.atMessageStart, isFalse);
+
+      final s0 = detectAssistTrigger('/sk', 3);
+      expect(s0?.kind, AssistTriggerKind.slash);
+      expect(s0?.atMessageStart, isTrue);
 
       final s2 = detectAssistTrigger(r'$commit', 7);
       expect(s2?.kind, AssistTriggerKind.skill);
       expect(s2?.query, 'commit');
 
-      // 邮箱与 URL 中间绝不误触发
+      // 邮箱、URL、路径词与货币金额绝不误触发
       expect(detectAssistTrigger('user@example.com', 12), isNull);
       expect(detectAssistTrigger('https://a.com/x', 15), isNull);
+      expect(detectAssistTrigger('/src/main.dart', 4), isNull);
+      expect(detectAssistTrigger(r'price $9.99', 11), isNull);
+      expect(detectAssistTrigger(r'budget $10k', 11), isNull);
     });
 
-    test('filterSkills ranks prefix > name match > description match', () {
+    test('filterSkills and buildSlashAssistItems match t3code ranking rules',
+        () {
       const skills = [
+        UiSkillItem(
+            name: 'mini-term-release',
+            description: 'Release workflow',
+            source: 'project'),
         UiSkillItem(name: 'my-commit', description: 'desc', source: 'user'),
-        UiSkillItem(name: 'review', description: 'commit helper', source: 'user'),
-        UiSkillItem(name: 'commit', description: 'git commit', source: 'project'),
+        UiSkillItem(
+            name: 'review', description: 'commit helper', source: 'user'),
+        UiSkillItem(
+            name: 'commit', description: 'git commit', source: 'project'),
       ];
       final res = filterSkills(skills, 'commit');
       expect(res.map((e) => e.name).toList(), ['commit', 'my-commit', 'review']);
+
+      const builtins = [
+        BuiltinSlashCommand(name: 'compact', description: 'Compact'),
+        BuiltinSlashCommand(name: 'commit', description: 'Dup command'),
+      ];
+      // 行首：去重掉与 skill 同名的 commit 命令，保留 compact + 全部 skills
+      final head = buildSlashAssistItems(
+        skills: skills,
+        builtinCommands: builtins,
+        query: '',
+        atMessageStart: true,
+      );
+      expect(head.first.kind, SlashAssistEntryKind.command);
+      expect(head.first.commandName, 'compact');
+      expect(
+        head.where((e) => e.kind == SlashAssistEntryKind.command).length,
+        1,
+      );
+
+      // 非行首：隐藏命令，保留 skills
+      final mid = buildSlashAssistItems(
+        skills: skills,
+        builtinCommands: builtins,
+        query: '',
+        atMessageStart: false,
+      );
+      expect(mid.every((e) => e.kind == SlashAssistEntryKind.skill), isTrue);
+
+      // `/skill:rel` 命中词边界 mini-term-release，`/mtr` 模糊命中
+      final bySkillPrefix = buildSlashAssistItems(
+        skills: skills,
+        builtinCommands: builtins,
+        query: 'skill:rel',
+        atMessageStart: true,
+      );
+      expect(bySkillPrefix.length, 1);
+      expect(bySkillPrefix.first.skill?.name, 'mini-term-release');
+
+      final byFuzzy = buildSlashAssistItems(
+        skills: skills,
+        builtinCommands: builtins,
+        query: 'mtr',
+        atMessageStart: true,
+      );
+      expect(byFuzzy.length, 1);
+      expect(byFuzzy.first.skill?.name, 'mini-term-release');
     });
 
     test('attachmentSendGate enforces ready/pending/failed/empty rules', () {
@@ -738,6 +811,58 @@ void main() {
       expect(pickedFile, 'lib/main.dart');
     });
 
+    testWidgets('AssistPopover renders /skill: rows and picks slash skill',
+        (tester) async {
+      String? pickedPrefix;
+      UiSkillItem? pickedSkill;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(Brightness.dark),
+          home: Scaffold(
+            body: AssistPopover(
+              trigger: const AssistTrigger(
+                kind: AssistTriggerKind.slash,
+                start: 4,
+                end: 14,
+                query: 'skill:rel',
+              ),
+              paneId: 'p1',
+              assist: const UiAssistState(
+                files: null,
+                skills: UiSkillsAssistState(
+                  paneId: 'p1',
+                  loading: false,
+                  loaded: true,
+                  prefix: r'$',
+                  skills: [
+                    UiSkillItem(
+                      name: 'mini-term-release',
+                      description: 'Release workflow',
+                      source: 'project',
+                    ),
+                  ],
+                ),
+              ),
+              strings: const AppStrings(AppLang.zh),
+              onPickFile: (_) {},
+              onPickSkill: (p, sk) {
+                pickedPrefix = p;
+                pickedSkill = sk;
+              },
+              onDismiss: () {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('命令与技能'), findsOneWidget);
+      expect(find.textContaining('/skill:mini-term-release'), findsOneWidget);
+      await tester.tap(find.textContaining('/skill:mini-term-release'));
+      await tester.pump();
+      expect(pickedPrefix, r'$');
+      expect(pickedSkill?.name, 'mini-term-release');
+    });
+
     testWidgets('AttachmentStrip renders failed card with retry & remove',
         (tester) async {
       String? retried;
@@ -798,6 +923,7 @@ void main() {
             questionActive: false,
             questionAnswered: false,
             answeredLabels: const [],
+            approvalActive: false,
             tools: const [],
           );
 
@@ -1126,6 +1252,7 @@ UiMirrorRow _questionRow({
     questionActive: true,
     questionAnswered: false,
     answeredLabels: const [],
+    approvalActive: false,
   );
 }
 

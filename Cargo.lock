@@ -2002,9 +2002,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -4813,6 +4813,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "latex-rust"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8094b939c8af51f9c7d08256ffa607b743e24d466d9a0ccc602dc748c911e54"
+dependencies = [
+ "ttf-parser",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5368,7 +5377,7 @@ dependencies = [
 
 [[package]]
 name = "mt-ai"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -5385,7 +5394,7 @@ dependencies = [
 
 [[package]]
 name = "mt-app"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5399,6 +5408,7 @@ dependencies = [
  "gpui-webview",
  "iana-time-zone",
  "image",
+ "latex-rust",
  "lb-wry",
  "libloading",
  "markdown",
@@ -5445,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "mt-app-core"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5459,6 +5469,7 @@ dependencies = [
  "mt-pty",
  "parking_lot",
  "ring",
+ "serde",
  "serde_json",
  "tracing",
  "unicode-segmentation",
@@ -5468,7 +5479,7 @@ dependencies = [
 
 [[package]]
 name = "mt-config"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -5492,7 +5503,7 @@ dependencies = [
 
 [[package]]
 name = "mt-extensions"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "dirs 6.0.0",
  "serde",
@@ -5503,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "mt-git-helper"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "mt-core",
@@ -5514,14 +5525,14 @@ dependencies = [
 
 [[package]]
 name = "mt-i18n"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mt-layout"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "mt-config",
@@ -5534,7 +5545,7 @@ dependencies = [
 
 [[package]]
 name = "mt-project"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5556,7 +5567,7 @@ dependencies = [
 
 [[package]]
 name = "mt-pty"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "mt-core",
@@ -5568,7 +5579,7 @@ dependencies = [
 
 [[package]]
 name = "mt-relay"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5597,7 +5608,7 @@ dependencies = [
 
 [[package]]
 name = "mt-remote"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "mt-ai",
@@ -5633,10 +5644,12 @@ dependencies = [
 
 [[package]]
 name = "mt-service"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
+ "dirs 6.0.0",
  "futures",
  "mt-ai",
  "mt-app-core",
@@ -5655,10 +5668,13 @@ dependencies = [
  "parking_lot",
  "qrcode",
  "ring",
+ "rusqlite",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "unicode-segmentation",
+ "uuid",
  "windows 0.62.2",
  "zed-reqwest",
 ]
@@ -5683,7 +5699,7 @@ dependencies = [
 
 [[package]]
 name = "mt-syntax-pack"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "mt-syntax-pack-abi",
  "tree-sitter",
@@ -5708,11 +5724,11 @@ dependencies = [
 
 [[package]]
 name = "mt-syntax-pack-abi"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 
 [[package]]
 name = "mt-terminal"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -5726,7 +5742,7 @@ dependencies = [
 
 [[package]]
 name = "mt-theme-packs"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "anyhow",
  "serde",
@@ -5737,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "mt-ui"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5755,7 +5771,7 @@ dependencies = [
 
 [[package]]
 name = "mt-usage"
-version = "1.14.17-pre"
+version = "1.14.25-pre"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -6693,9 +6709,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -8777,10 +8793,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -9790,6 +9807,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
